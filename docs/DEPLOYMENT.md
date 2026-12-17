@@ -30,6 +30,60 @@ sessions fall back to tmux/Ghostty paste and the settings hook), `tmux` on
 any device that should accept started sessions or hand-offs, and `rsync`
 plus ssh if you want files of 64 MiB and up to move.
 
+## Local Codex sessions
+
+**No setup is needed.** Launch `codex` normally and send a message. Start
+nerve before or after Codex. Allow a process scan (five seconds by default)
+for sessions to appear or disappear. `nerve --list` takes a fresh snapshot.
+This works independently of sync and never installs hooks or launches Codex.
+
+On macOS and Linux, nerve checks for local `codex` processes. With none,
+it does not start an observer or scan Codex files. With Codex running:
+
+- If the default same-user app server is listening, nerve reads its loaded
+  top-level conversations, excluding title-generation helpers and subagents.
+  Closing a terminal doesn't necessarily unload its conversation. A row
+  means the owner still has that thread, not that the tab is still open.
+- For other threads, nerve can see a Codex process holding a session file
+  open for writing. It reads recent conversation events, not arbitrary
+  history. A process closing its writer removes the row unless a server
+  still owns it.
+
+Only the owning server can reliably report approvals, questions and failed
+turns. With a transcript alone, a pending prompt may still show **Working**
+and a failed request may show **Idle**. Check Codex itself before assuming
+an idle task succeeded. A new terminal may not appear until its first turn.
+
+If a session is missing, check that both programs run as the same user with
+matching `CODEX_HOME` (default `~/.codex`). Private runtimes need an
+accessible writer under `sessions/`; restricted process visibility,
+ephemeral threads and clients that close their files can prevent detection.
+A short `codex exec` can finish between scans. No archived or read-only
+conversation is promoted to live just because it changed recently.
+
+**Optional overrides** in nerve's `config.toml` (restart after editing):
+
+```toml
+[codex]
+enabled = false  # skip Codex discovery entirely
+```
+
+Alternatively, to watch **only** a specific trusted same-user server:
+
+```toml
+[codex]
+socket = "/absolute/path/to/owner.sock"  # or "default" for the standard socket
+```
+
+This disables standalone discovery. Remove the override to restore automatic
+mode. `default` resolves to `$CODEX_HOME/app-server-control/app-server-control.sock`.
+**Codex offline** means nerve cannot reach or initialize the pinned owner.
+Check the socket, user and Codex version (tested with CLI 0.178.0). Only
+threads loaded by that owner appear. An oversized history reply is skipped;
+close and reopen the panel to retry. The one-shot `--list` and `--dump`
+commands allow five seconds for the server; a large or slow server can
+therefore show more sessions in the TUI than in a one-shot snapshot.
+
 ## Connect devices
 
 On the first device:

@@ -30,6 +30,9 @@ src/
     worker.rs         Background thread: FS-watch + 1 Hz heartbeat → sessions,
                       the open session's transcript, notification clicks
     claude.rs         Session + background-job discovery, PID/TTY dedup, stop/kill
+    codex.rs          Combine live local Codex sources, selected history
+    codex/writers.rs  macOS and Linux writable rollouts and bounded event tails
+    codex/rpc.rs      Same-user Unix WebSocket, bounded RPC and invalidations
     statusline.rs     `nerve statusline` hook + reader for Claude's own cost/context
     jsonl.rs          Transcript tail → SessionState; token usage; LogEntry
     jsonl_cache.rs    Incremental parse cache keyed by (mtime, len, inode)
@@ -57,7 +60,7 @@ src/
     dialog.rs         Notify, keep private, rename, hand-off, start a session, sync a
                       folder, folder rules, earlier versions, answering a request,
                       connecting a device, keys
-    markdown.rs       Claude's markdown as a terminal shows it (headings, lists, code, tables)
+    markdown.rs       Conversation markdown as a terminal shows it (headings, lists, code, tables)
     theme.rs          Colour roles and built-in themes
   sync/               Cross-device sync over Nostr, see the Sync section below
     protocol.rs       Wire format (pure): envelopes, state, requests, offers
@@ -116,6 +119,59 @@ src/
    after a grace period. A session waiting for 48 h or more goes to `Dormant`
    and is kept.
 
+### Local Codex observer
+
+Automatic by default. The discovery worker and one-shot CLI reuse the
+Claude process table. Only on a fresh table containing `codex` does nerve
+look for a default socket or inspect descriptors (macOS libproc or Linux
+`/proc`, bounded to 1,024 descriptors per process). No second `ps`, history
+walk, hooks or polling timer. `[codex].enabled = false` skips both sources;
+`[codex].socket` pins the server alone.
+
+A writable rollout in the same Codex home's `sessions/` is a fallback live
+signal. Check file ownership, inode and matching session metadata, skip
+subagents and read up to 256 KiB from each end. Cache by file key. Use only
+visible `event_msg` events for chat, never injected context from raw
+response records. Keep one selected chat. A closed writer is dropped at
+the next process scan. Deduplicate by thread ID, preferring the server.
+Use the first visible user prompt from the bounded prefix, falling back to
+an early tail prompt if needed. Keep the title across follow-ups and retain
+an observed server title when falling back to the same writer.
+
+Only a detected or pinned socket enables a second worker. One current-thread
+Tokio runtime observes an existing owner, without a subprocess. The socket file
+and connected peer must belong to the effective user. Sequential RPCs have
+4 s deadlines and 1 MiB frame/message limits. The observer never starts,
+resumes or controls a thread. `thread/loaded/list` (up to 256 IDs) defines
+membership, not `thread/list`, saved rollouts, SQLite or process age.
+Skip child threads and `thread_title` helpers, not all ephemeral threads.
+The interactive observer lets a full pass complete under per-request
+limits. Only a connection that published a snapshot and lasted at least
+10 seconds resets reconnect backoff. One-shot discovery has a separate
+five-second total limit for the socket.
+Notifications invalidate IDs; read metadata without turns for changed
+threads and reconcile all once a minute. Waiting flags override Working.
+For new or changed idle threads, fetch just the latest turn status (no
+items). Keep interrupted and failed outcomes across unchanged timestamps.
+Retry a transient lookup once and revisit unresolved outcomes at the next
+full reconciliation. Only a turn seen running can trigger a finish alert.
+On transport loss prefer live writers. Otherwise keep offline rows through
+one reconnect attempt in automatic mode, or until reconnection when pinned.
+Reconnect with backoff up to 60 s. Connection epochs start at one; zero
+identifies writer-only fallback so a source change isn't a notification.
+
+Two watch channels hold the latest selection and snapshot. Only the open,
+focused Codex panel requests history: on selection, status change and at
+one-second intervals while working. Initial load, a missed overlap and
+turn transitions reconcile up to five newest-first pages of 16 items.
+Working polls merge the newest four by turn/item ID, replacing changed
+tools in place. Older changes may wait until the next full chat refresh.
+An oversized frame closes the socket. Reconnect for metadata, show a size
+notice, and retry with a small tail on the next observed turn. Keep at most
+16 KiB per visible item and 128 KiB of text total. Ignore reasoning, raw
+outputs, attachments and unknown items. Discard stale replies. No Codex
+row, transcript or viewing hint goes through the Claude sync protocol.
+
 ## State model
 
 `Processing` → `ToolRunning(tool)` → `WaitingForInput` → `Idle` → `Error` →
@@ -124,16 +180,27 @@ you (waiting or failed), Working and Idle. Notifications fire on
 committed transitions into `WaitingForInput` and `Error`, and into `Idle`
 for sessions marked with `n`.
 
+Claude discovery and its registry stay separate from the Codex roster.
+They meet as `Row` and `Said`. Row identity includes origin (Claude, Codex
+or device request), device and native ID. One ordered projection of row
+indices drives navigation and both list widths. Priority is the default;
+`g` persists Agent or Project in `prefs.toml`. Project keys include device
+and path. Needs you is always first among matches. Agent filters are
+transient and do not hide device requests; hidden attention is counted.
+
 ## CPU budget
 
-With six sessions a healthy instance uses about 0.15 s of CPU per minute and
+With six idle sessions a healthy instance uses about 0.15 s of CPU per minute and
 about 12 MB of RSS. The main loop is floored at 50 ms per iteration, the
 process table is cached, and transcripts are re-parsed only when
 `(mtime, len, inode)` changes. Only while a spinner shows (a session
 working, or the panel waiting for its transcript) does the screen
 redraw ten times a second; ratatui writes only the cells that changed.
 Discovery's channel is drained every pass; the rest of the tick runs
-at `refresh_interval_ms`.
+at `refresh_interval_ms`. Claude wakeups coalesce into one slot and the
+worker has a bounded update queue. Only the open panel retains a prepared
+Markdown layout (up to 2,048 lines), keyed by row, content, theme, tool
+expansion and width. Scrolling and spinner frames reuse the layout.
 
 Watch for crossterm's `try_read`: it spins on `read() == 0` once the tty
 hangs up, which is why `spawn_tty_watchdog` exists. Don't remove it.

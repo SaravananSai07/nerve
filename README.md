@@ -1,15 +1,15 @@
 # nerve
 
 A TUI for watching, answering and steering Claude Code sessions across
-terminal tabs, tmux panes and your other devices. It works with Claude
-Code sessions only, for now.
+terminal tabs, tmux panes and your other devices. Local [Codex conversations](#codex)
+appear automatically in the same list (read-only).
 
 ## What it does
 
 - Discovers every Claude Code session on your machine: terminal CLI sessions, Claude desktop-app sessions, and `claude --bg` background jobs (including parked ones waiting on you)
 - Reads Claude's own `~/.claude` and `$CLAUDE_CONFIG_DIR` (both, if they differ)
 - Puts what needs you first: one list grouped into **Needs you** (questions, permission prompts, failures, longest-waiting first), **Working** and **Idle**, under a one-line summary such as "Two sessions need you."
-- Opens any session in a side panel: what it is asking (answer with `1`–`9`), its recent transcript, its folder, branch and cost, and a line to type a prompt into
+- Opens a Claude session in a side panel: what it is asking (answer with `1`–`9`), its recent transcript, its folder, branch and cost, and a line to type a prompt into
 - Jump to a session with one keypress: its terminal tab (Ghostty, tmux), the Claude app, or `claude attach` for a background job
 - Stop terminal sessions and background jobs, after asking
 - Desktop notifications when a session asks, wants permission or fails, and when one finishes a turn. Clicking one opens nerve on that session
@@ -24,17 +24,50 @@ devices (a new device, a new folder) wait under Needs you too. The time
 on the right is how long a working session's turn has run, and for the
 rest, how long since its last activity.
 
+## Codex
+
+Start `codex` as usual and send a prompt. On macOS and Linux, nerve picks
+up live local conversations on its normal process scan (every five seconds
+by default). No hooks, separate server or configuration required. A saved
+conversation alone never appears as a running session.
+
+Nerve uses the existing Codex server when available. For standalone clients
+it can also recognize a conversation held open for writing under the same
+`$CODEX_HOME` (normally `~/.codex`). This fallback shows recent messages and
+turn activity, but not every approval or tool. Ephemeral sessions without
+either signal won't appear. See [discovery and optional overrides](docs/DEPLOYMENT.md#local-codex-sessions).
+
+The agent labels distinguish Claude and Codex. Press `g` to switch from
+**Priority** to **Agent** or **Project**. Needs you stays above all three.
+`f` filters the list independently; `!` reveals hidden sessions. Open a
+Codex thread to read recent prompts, progress, replies and tool summaries.
+Answer requests and run commands in Codex itself. Codex sessions and
+notifications stay local; no prompt sending, approvals, stop, hand-off,
+remote viewing or cost estimates. Confirmed changes can notify this device
+while nerve is running, not on initial connection or reconnect.
+
 ## Keybindings
 
 Press `?` inside nerve for the in-app list. The bottom line always shows
 the keys that work right now.
+
+On **Sessions**, click a row to select it or double-click to open its chat
+just like `Enter`. Press `c` to copy the selected session’s full title, even
+if the list truncates it. To copy part of a title or a chat,
+drag across the text and press `c`. `Esc` clears the highlight. Dragging
+alone never changes the clipboard. Copy uses `pbcopy` on macOS or `wl-copy`,
+`xclip` or `xsel` on Linux.
+
+Inside tmux, use `tmux set mouse on` to enable mouse input for the current
+session. If it’s off, nerve occasionally shows a brief reminder above the
+shortcuts. It never changes your tmux settings.
 
 | Key | Action |
 |-----|--------|
 | `j/k` `↑/↓` | Move between sessions (the cursor stays on its session when the list reorders) |
 | `Enter` `l` `→` | Open the session's panel: beside the list at 110 columns or wider, full screen below that |
 | `h` `←` `Esc` | Close the panel |
-| `PgUp` `PgDn` `Home` `End` | Scroll the transcript. The mouse wheel scrolls it under the pointer and moves through the list beside it (in tmux, with `set -g mouse on`). Hold Shift to select text |
+| `PgUp` `PgDn` `Home` `End` | Scroll the transcript. The mouse wheel scrolls it under the pointer and moves through the list beside it. Hold Shift (Option in some terminals) to use the terminal’s own selection |
 | `1`–`9` | Answer the question or permission prompt under the cursor |
 | `y` `n` | Allow or refuse the request under the cursor (`Enter` reviews it first) |
 | `i` | Write a prompt to the session (`Enter` sends, or queues it while a turn runs; `⌥Enter` starts a new line) |
@@ -46,7 +79,10 @@ the keys that work right now.
 | `P` | Capture its terminal screen into the panel (Ghostty, tmux) |
 | `H` | Hand it to another device |
 | `s` | Start a session on any device: pick the device, a folder there and the prompt |
-| `/` | Find: letters in order, case-insensitive, across title, project, folder and device |
+| `g` | Group by Priority (default), Agent or Project; saved across restarts |
+| `f` / `!` | Cycle All → Claude → Codex / clear agent and search filters |
+| `e` | Expand or fold tool runs in the open conversation |
+| `/` | Find by title, project, folder, device or agent; exact `claude` or `codex` selects that agent |
 | `Tab` | Sessions, Sync, Settings |
 | `?` | All keys |
 | `q` | Quit (`Ctrl+C` quits from anywhere) |
@@ -136,7 +172,7 @@ check_on_launch = true            # quiet daily check vs crates.io
 ```
 
 A parse error in this file shows on the bottom line at start, and
-defaults fill in for any missing field. `prefs.toml` keeps the theme
+defaults fill in for any missing field. `prefs.toml` keeps the grouping, the theme
 picked in Settings and "don't ask again" answers; it is schema-versioned
 and migrated automatically across upgrades.
 
@@ -168,7 +204,7 @@ Without a wrapped command, `nerve statusline` prints a compact
 | Path | Purpose |
 |------|---------|
 | `~/.config/nerve/config.toml` (or `~/Library/Application Support/nerve/` on macOS) | User config |
-| `~/.config/nerve/prefs.toml` | Persistent UI prefs (theme, "don't ask again") |
+| `~/.config/nerve/prefs.toml` | Persistent UI prefs (grouping, theme, "don't ask again") |
 | `~/.config/nerve/notify.toml` | Who gets which notifications |
 | `~/.config/nerve/themes/*.toml` | User-provided themes |
 | `~/.config/nerve/nerve.log` | Rolling warn/error log (~1 MiB max, rotated to `nerve.log.1`) |
@@ -235,6 +271,13 @@ cargo install nerve-tui --locked --force # equivalent, manual form
 By default, nerve checks crates.io once a day and mentions a newer version on the bottom line when it starts. The installer prompts to opt out; or set `check_on_launch = false` under `[updates]` in `~/.config/nerve/config.toml`.
 
 ## CLI
+
+When Codex sessions are found or a server is pinned, `--list` labels
+each agent and `--dump`
+adds `agent` (`claude` or `codex`) to each entry. The two agents have
+different fields. With no Codex sessions or override the original output is
+unchanged. An unavailable pinned owner warns on stderr without suppressing
+Claude sessions.
 
 ```
 nerve          # launch TUI

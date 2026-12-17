@@ -178,3 +178,61 @@ TUI as alpha.
 | `f` on gamma in Settings, then `y` | Alpha and beta both drop gamma |
 | `x` on a folder, then `y` | Alpha stops syncing; beta drops the folder too (`nerve folders`) |
 | `p` on a session in a synced folder, then the folder option | The box warns `Stops syncing <path>.`; keeping it private stops syncing |
+
+## 4. Local Codex and mixed sessions
+
+`cargo test --all-targets` includes a temporary Unix WebSocket owner. It
+checks read-only method order, paging, interleaved status and approval
+messages, transient lookup errors, interrupted turns, bounded incremental
+history, oversized replies and stale selections. Tests also use real
+file descriptors with a synthetic process table to distinguish writers
+from readers and verify cleanup and deduplication. No Codex install needed.
+
+For a manual run, follow [Local Codex sessions](DEPLOYMENT.md#local-codex-sessions).
+
+1. Without a `[codex]` section, start nerve and one Claude session, then
+   run `codex` in the same folder and send a prompt. Check `--list`, `--dump`
+   and the TUI labels after a process scan. Close Codex: an old saved file
+   alone must not keep it visible. Repeat with Codex started first.
+2. Cycle `g` and restart. The selection should survive regrouping; grouping
+   should survive restart. Check `f`, `/codex` and `!`. Needs you stays
+   first; filtering it out should show a hidden attention count.
+3. At 120 and 80 columns open Codex, run a turn, scroll, expand tools with
+   `e`, and switch sessions rapidly. Only the selected chat should appear.
+   Check `i`, `1`, `x` and `H` cannot act on Codex. Answer in Codex.
+4. Optionally run `codex app-server --listen unix://` in an isolated home
+   and `codex --remote unix://` with the same home. Expect one row, even if
+   a writer is also visible. With `socket = "default"` pinned, stopping the
+   test owner should leave offline rows and no finish alert. Check that
+   `enabled = false` restores the original Claude-only CLI output.
+5. Send two distinct prompts without renaming a standalone session. Its title
+   should not change to the follow-up. On a shared server interrupt a turn,
+   restart nerve, then check its detail and `--list` for `Interrupted` (not
+   a successful completion). No historical finish notification should fire.
+6. With a test owner, count `thread/items/list` requests. After the initial
+   load of an unchanged working chat with stable item IDs expect one page of
+   four per second, none when closed or unfocused. A history frame over 1 MiB
+   should yield a size notice, not a retry loop; open another thread to check
+   that its transcript still works after reconnection.
+7. In two terminals in the same directory, start two Codex conversations.
+   Expect two user rows and no extra `thread_title` rows. Close one terminal:
+   a shared owner can keep its thread loaded. `codex resume <id>` should
+   keep the ID; `codex fork <id>` should create a distinct one. Repeat with
+   `codex --no-daemon` for a writer-only test on a supporting version.
+8. With a test owner returning 50 idle threads, delay each response by
+   130 ms. Expect the interactive list to populate on one connection even
+   though the complete refresh takes over 12 seconds. Count connections,
+   not just the final rows; one-shot commands have a shorter total limit.
+
+## 5. Selecting and copying in Sessions
+
+At 80 and 120 columns, click a session with a title longer than the row and
+press `c`. Paste into a text editor: expect the full title, not the agent
+label, truncation mark or project. A click alone must not open a session or
+answer a prompt. Double-click the same session: expect a split at 120
+columns and a full-width chat at 80. Two quick clicks on different sessions
+must only select the second. In a split, clicking another row changes the chat.
+Drag backwards across a chat line, including a wide character. Only the chat
+should be highlighted. Press `c` to copy that text. Repeat with `Esc` instead:
+the highlight should clear without touching the clipboard or closing the chat.
+Check that the wheel still scrolls the pane under it.
