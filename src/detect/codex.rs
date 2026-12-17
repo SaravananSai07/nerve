@@ -585,8 +585,11 @@ impl Observer {
                         _ = tx.closed() => break,
                         _ = observe(&path,&tx,&mut selection,&mut blocked) => (),
                     }
+                    // Reset only after a connection published a snapshot and
+                    // stayed up a while; a slow or flapping server keeps backing off.
+                    let was_online = tx.borrow().online;
                     tx.send_modify(|s| s.online = false);
-                    if started.elapsed() >= Duration::from_secs(10) {
+                    if was_online && started.elapsed() >= Duration::from_secs(10) {
                         backoff = 1;
                     }
                     tokio::select! {
@@ -638,7 +641,9 @@ async fn observe(
         let full = Instant::now() >= full_at;
         let mut fetch = fetch_at.is_some_and(|at| Instant::now() >= at);
         if full || !c.dirty.is_empty() {
-            let next = timeout(Duration::from_secs(12), reconcile(&mut c, &roster, full)).await??;
+            // No aggregate deadline: each request has its own, and the roster
+            // is capped, so a large healthy roster still reaches its snapshot.
+            let next = reconcile(&mut c, &roster, full).await?;
             if full {
                 full_at = Instant::now() + REFRESH;
             }
