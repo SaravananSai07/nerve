@@ -2,16 +2,17 @@
 //! see, local.json for a viewing TUI, the notify book, and the
 //! notifications a new state calls for.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use nostr_sdk::prelude::PublicKey;
 
-use super::{away_flag, local_file, Agent};
+use super::{away_flag, local_file, Agent, PeerView};
 use crate::notify::{self, Alert, Click};
 use crate::notify::{NotifyBook, NotifyPrefs};
 use crate::state::session::DiscoverySnapshot;
+use crate::sync::fleet::CodexShare;
 use crate::sync::inject;
 use crate::sync::protocol::{self, Body, DeviceState, Envelope, RemoteSession};
 
@@ -123,6 +124,34 @@ fn fingerprint(state: &DeviceState) -> String {
     serde_json::to_string(&fp).unwrap_or_default()
 }
 
+/// A peer's state older than this no longer vouches that it reads Codex
+/// previews.
+const CODEX_FRESH_SECS: u64 = 180;
+
+/// Peers whose latest state, at most `CODEX_FRESH_SECS` old, says they
+/// read Codex previews v1. Silent, stale, older or newer peers get none.
+fn codex_readers(peers: &[PeerView], now: u64) -> BTreeSet<String> {
+    peers
+        .iter()
+        .filter(|p| {
+            p.state.as_ref().is_some_and(|s| {
+                s.codex_version == protocol::CODEX_VERSION && now.abs_diff(s.generated_at) <= CODEX_FRESH_SECS
+            })
+        })
+        .map(|p| p.name.clone())
+        .collect()
+}
+
+/// The Codex part of the publish fingerprint: who gets which previews, so
+/// a new reader or a changed preview republishes. Empty when nobody
+/// would get any.
+fn codex_fingerprint<T: serde::Serialize>(readers: &BTreeSet<String>, previews: &[T]) -> String {
+    if readers.is_empty() || previews.is_empty() {
+        return String::new();
+    }
+    format!("\ncodex:{}", serde_json::to_string(&(readers, previews)).unwrap_or_default())
+}
+
 /// Transcript tail as display lines (the same parser the preview uses).
 pub(super) fn tail_lines(transcript: &Path, n: usize) -> Vec<String> {
     crate::detect::jsonl::read_tail_entries(transcript, n)
@@ -191,6 +220,9 @@ impl Agent {
             approvals: self.approvals.clone(),
             linked: self.peers.iter().map(|(_, k)| k.to_hex()).collect(),
             invite: self.invite.as_ref().filter(|(_, until)| crate::util::now_secs() < *until).map(|(c, _)| c.clone()),
+            codex_version: protocol::CODEX_VERSION,
+            // Added per peer in `maybe_publish`, only for peers that read them.
+            codex: Vec::new(),
         }
     }
 
@@ -294,9 +326,12 @@ impl Agent {
         }
     }
 
+    /// Long-lived only: a viewer reads local.json, so one device never has
+    /// two publishers.
     pub(super) async fn maybe_publish(&mut self) {
         if !self.ctx.long_lived() {
             self.read_local();
+            return;
         }
         if self.last_build.is_some_and(|t| t.elapsed() < MIN_GAP) && !self.publish_now {
             return;
@@ -305,15 +340,32 @@ impl Agent {
         // tmux is a process to spawn: not on the loop the mod socket shares.
         let panes = tokio::task::spawn_blocking(inject::tmux_panes).await.unwrap_or_default();
         let full = self.build_state(&panes);
-        if self.ctx.long_lived() {
-            self.show_local(&full);
-        }
+        self.show_local(&full);
         if self.peers.is_empty() {
             self.publish_now = false;
             return;
         }
         let state = self.for_peers(full);
-        let fp = fingerprint(&state);
+        // Codex previews ride only to peers that said they read them, and
+        // never into local.json or alerts (`full` stays without them).
+        let (previews, readers) = if matches!(self.ctx.fleet.share_codex, CodexShare::Off) {
+            (Vec::new(), BTreeSet::new())
+        } else {
+            let previews = self
+                .hub
+                .as_ref()
+                .and_then(|h| h.codex.lock().ok())
+                .map(|p| p.visible(&self.ctx.fleet))
+                .unwrap_or_default();
+            let readers = if previews.is_empty() {
+                BTreeSet::new()
+            } else {
+                let now = crate::util::now_secs();
+                self.view.lock().map(|v| codex_readers(&v.peers, now)).unwrap_or_default()
+            };
+            (previews, readers)
+        };
+        let fp = fingerprint(&state) + &codex_fingerprint(&readers, &previews);
         let changed = self.last_state.as_deref() != Some(fp.as_str());
         let due = self.last_publish.is_none_or(|t| t.elapsed() >= HEARTBEAT);
         if !(changed || due || self.publish_now) {
@@ -321,9 +373,22 @@ impl Agent {
         }
         self.publish_now = false;
         self.last_publish = Some(Instant::now());
-        let env = Envelope::new(&self.ctx.fleet.device, Body::State(Box::new(state)));
+        let device = &self.ctx.fleet.device;
+        let with_codex = (!readers.is_empty() && !previews.is_empty()).then(|| {
+            let mut s = state.clone();
+            s.codex = previews;
+            Envelope::new(device, Body::State(Box::new(s)))
+        });
+        // A preview must never crowd an otherwise deliverable Claude
+        // state out of the NIP-44 plaintext limit.
+        let with_codex = with_codex.filter(|env| env.encode().len() <= u16::MAX as usize);
+        let plain = Envelope::new(device, Body::State(Box::new(state)));
         for (name, pk) in self.peers.clone() {
-            if let Err(e) = self.t.put_state(&pk, &env).await {
+            let env = match &with_codex {
+                Some(c) if readers.contains(&name) => c,
+                _ => &plain,
+            };
+            if let Err(e) = self.t.put_state(&pk, env).await {
                 self.note(format!("publish to {name} failed: {e}"));
             }
         }
@@ -334,6 +399,48 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn peer(name: &str, state: Option<(u8, u64)>) -> PeerView {
+        PeerView {
+            name: name.into(),
+            state: state.map(|(codex_version, generated_at)| DeviceState {
+                codex_version,
+                generated_at,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_fresh_v1_peers_read_codex_previews() {
+        let now = 10_000;
+        let peers = [
+            peer("v1", Some((1, now - 30))),
+            peer("edge", Some((1, now - CODEX_FRESH_SECS))),
+            peer("ahead", Some((1, now + 5))),
+            peer("stale", Some((1, now - CODEX_FRESH_SECS - 1))),
+            peer("old", Some((0, now))),
+            peer("future", Some((2, now))),
+            peer("silent", None),
+        ];
+        let got: Vec<String> = codex_readers(&peers, now).into_iter().collect();
+        assert_eq!(got, ["ahead", "edge", "v1"]);
+    }
+
+    #[test]
+    fn codex_fingerprint_follows_readers_and_previews() {
+        let none = BTreeSet::new();
+        let one: BTreeSet<String> = ["pi".to_string()].into();
+        let two: BTreeSet<String> = ["mac".to_string(), "pi".to_string()].into();
+        assert!(codex_fingerprint(&none, &["a"]).is_empty(), "no reader: nothing to send");
+        assert!(codex_fingerprint::<&str>(&one, &[]).is_empty(), "sharing off sends nothing");
+        let base = codex_fingerprint(&one, &["a"]);
+        assert!(!base.is_empty());
+        assert_ne!(base, codex_fingerprint(&two, &["a"]), "a new reader must get them");
+        assert_ne!(base, codex_fingerprint(&one, &["b"]), "a changed preview republishes");
+        assert_eq!(base, codex_fingerprint(&one, &["a"]));
+    }
 
     #[test]
     fn another_devices_state_does_not_renotify_a_question_here() {

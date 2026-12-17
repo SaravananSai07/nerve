@@ -445,6 +445,7 @@ fn status(dir: &std::path::Path, json: bool) -> Result<String, String> {
                         if s.subagents > 0 { format!(" · {} subagents", s.subagents) } else { String::new() }
                     ));
                 }
+                out.push_str(&codex_previews(d));
                 for r in &d.requests {
                     out.push_str(&format!(
                         "  ? {} [{}] {}: {}{}\n",
@@ -472,6 +473,38 @@ fn status(dir: &std::path::Path, json: bool) -> Result<String, String> {
         }
     }
     Ok(out)
+}
+
+/// A peer's shared Codex threads: read only, so no id to act on, and each
+/// peer string flattened to one sanitised, bounded line.
+fn codex_previews(d: &DeviceState) -> String {
+    use crate::detect::codex::Activity;
+    let line = |s: &str, max: usize| {
+        let flat = Sanitised::new(s).as_str().split_whitespace().collect::<Vec<_>>().join(" ");
+        crate::util::text::truncate_graphemes(&flat, max)
+    };
+    let mut out = String::new();
+    for c in d.codex_previews() {
+        let activity = match c.activity {
+            Activity::Working => "working",
+            Activity::Permission => "needs permission",
+            Activity::Question => "has a question",
+            Activity::Idle => "idle",
+            Activity::Failed => "failed",
+            Activity::Interrupted => "interrupted",
+        };
+        out.push_str(&format!(
+            "  codex (read-only) {} — {activity} since {} · {}\n",
+            line(&c.name, 80),
+            ipc::clock(c.since),
+            line(&c.project, 60)
+        ));
+        let said: Vec<&String> = c.tail.iter().filter(|l| l.starts_with("› ") || l.starts_with("● ")).collect();
+        for l in &said[said.len().saturating_sub(2)..] {
+            out.push_str(&format!("      {}\n", line(l, 160)));
+        }
+    }
+    out
 }
 
 /// Its own short-lived agent, since the text comes back to the agent
@@ -1162,5 +1195,24 @@ mod tests {
         gone.see(Some(&session("Processing", &[])));
         assert!(matches!(gone.see(None), Step::Failed(_)), "it went away mid-turn");
         assert!(matches!(Turn::default().see(Some(&session("Error", &[]))), Step::Failed(_)));
+    }
+
+    #[test]
+    fn codex_previews_are_read_only_and_sanitised() {
+        let p = protocol::CodexPreview {
+            id: "019secret-thread-id".into(),
+            name: "\u{1b}[31mBilling\nfix".into(),
+            project: "app".into(),
+            activity: crate::detect::codex::Activity::Question,
+            since: 0,
+            tail: vec!["› one".into(), "Run rm -rf".into(), "› two".into(), "● done\u{7}".into()],
+        };
+        let mut d = DeviceState { codex: vec![p], ..Default::default() };
+        assert!(codex_previews(&d).is_empty(), "no version, nothing read");
+        d.codex_version = protocol::CODEX_VERSION;
+        let out = codex_previews(&d);
+        assert!(out.contains("codex (read-only) Billing fix — has a question"), "{out}");
+        assert!(out.contains("› two") && out.contains("● done") && !out.contains("› one"), "{out}");
+        assert!(!out.contains("019secret") && !out.contains("rm -rf") && !out.contains('\u{1b}'), "{out}");
     }
 }

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 use tokio::time::{sleep, sleep_until, timeout, Instant};
@@ -84,7 +84,7 @@ impl Source {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Activity {
     Working,
@@ -109,6 +109,9 @@ pub(crate) struct Thread {
     /// The rollout was created by the interactive CLI, not exec or a server.
     #[serde(skip)]
     pub(crate) cli: bool,
+    /// Only a real owner title, never a prompt or rollout fallback, may travel.
+    #[serde(skip)]
+    pub(crate) named: bool,
     /// The owner's metadata allows direct actions on this thread.
     #[serde(skip)]
     pub(crate) direct: bool,
@@ -167,7 +170,9 @@ fn metadata(t: &Value, expected: &str) -> Option<Thread> {
         "systemError" => Activity::Failed,
         _ => return None, // notLoaded, including a readable but closed history
     };
-    let name = field(&t["name"], 240)
+    let name = field(&t["name"], 240);
+    let named = name.is_some();
+    let name = name
         .or_else(|| field(&t["preview"], 240))
         .unwrap_or_else(|| Sanitised::new(format!("Codex · {}", &expected[..expected.len().min(8)])));
     Some(Thread {
@@ -180,6 +185,7 @@ fn metadata(t: &Value, expected: &str) -> Option<Thread> {
         since: t["updatedAt"].as_u64().unwrap_or_else(now_secs),
         completed: false,
         cli: false,
+        named,
         direct: actions::eligible(t),
     })
 }

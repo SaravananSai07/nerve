@@ -377,7 +377,7 @@ impl App {
             } else if self.drain() {
                 self.rebuild();
             }
-            self.discovery.want_codex(self.open_here().filter(|k| k.origin == Origin::Codex).map(|k| k.id.as_str()));
+            self.discovery.want_codex(self.open_codex_here().map(|k| k.id.as_str()));
             self.share_viewing();
             self.floor_iteration(loop_start);
         }
@@ -420,6 +420,7 @@ impl App {
                 && self.cur_row().is_some_and(|r| {
                     r.status == Status::Starting
                         || (r.key.origin == Origin::Codex
+                            && r.is_local()
                             && r.status != Status::Offline
                             && self.observed.online
                             && self.observed.transcript(&r.key.id).is_none())
@@ -444,6 +445,13 @@ impl App {
         }
         if let Some(h) = &self.sync {
             self.agent = h.snapshot();
+            if self.agent.sharing_codex
+                && self.discovery.is_alive()
+                && self.config.codex.socket.is_none()
+                && self.config.codex.enabled
+            {
+                h.observe_codex(&self.observed, self.open_codex_here().map(|k| k.id.as_str()));
+            }
         }
         self.follow_connect();
         self.follow_start();
@@ -513,7 +521,7 @@ impl App {
         any
     }
 
-    /// Codex is never published to the sync agent. Only this TUI can
+    /// Peers never issue Codex notifications. Only this TUI can
     /// announce a verified transition, never initial discovery/reconnection.
     fn notify_codex(&self, next: &codex::Snapshot) {
         if !next.online || std::sync::Arc::ptr_eq(&next.threads, &self.observed.threads) {
@@ -541,7 +549,7 @@ impl App {
             return None;
         }
         let prefs = &self.notify_book().prefs;
-        let open = self.open_here().is_some_and(|k| k.origin == Origin::Codex && k.id == t.id.as_str());
+        let open = self.open_codex_here().is_some_and(|k| k.id == t.id.as_str());
         match t.activity {
             Activity::Permission if prefs.attention_on(&self.me) => Some(Alert::Permission),
             Activity::Question if prefs.attention_on(&self.me) => Some(Alert::Question),
@@ -594,6 +602,12 @@ impl App {
     /// turns don't notify this device: you are reading it.
     fn open_here(&self) -> Option<&RowKey> {
         self.ui.cur.as_ref().filter(|_| self.focused && self.ui.open && self.ui.page == Page::Sessions)
+    }
+
+    /// `open_here` when it is a Codex thread on this device. A peer's
+    /// preview may share its id, but is never this device's thread.
+    fn open_codex_here(&self) -> Option<&RowKey> {
+        self.open_here().filter(|k| k.origin == Origin::Codex && k.device.is_none())
     }
 
     /// Tell the sync agent what `open_here` became, on change only. It may
@@ -899,6 +913,10 @@ impl App {
             return Some(&r.tail);
         }
         if r.key.origin == Origin::Codex {
+            // A peer's preview is all of its conversation there is here.
+            if !r.is_local() {
+                return Some(&r.tail);
+            }
             let chat = self.observed.transcript(&r.key.id);
             return if self.observed.online { chat } else { Some(chat.unwrap_or_default()) };
         }
@@ -1197,6 +1215,7 @@ mod app_tests {
             since: 0,
             completed,
             cli: false,
+            named: true,
             direct: false,
         };
         let seen = |app: &mut App, epoch: u64, prev: codex::Thread| {
@@ -1248,6 +1267,7 @@ mod app_tests {
                 since: 0,
                 completed: false,
                 cli: false,
+                named: true,
                 direct: false,
             }]
             .into(),
@@ -1291,6 +1311,61 @@ mod app_tests {
         press(&mut app, KeyCode::Char('t'));
         assert!(app.toast_text().contains("Codex is offline"));
         assert_eq!(app.order().len(), 2);
+    }
+
+    #[test]
+    fn a_peers_codex_preview_never_reads_or_waits_on_a_thread_here() {
+        use crate::sync::protocol::{CodexPreview, DeviceState};
+        let mut app =
+            App::for_test(Bridge::NoOp, vec![snap("shared", SessionKind::Terminal, SessionState::Processing)]);
+        let thread = codex::Thread {
+            id: Sanitised::new("shared"),
+            name: Sanitised::new("Local"),
+            cwd: Sanitised::new("/tmp/x"),
+            model: None,
+            branch: None,
+            activity: codex::Activity::Working,
+            since: 0,
+            completed: false,
+            cli: false,
+            named: true,
+            direct: false,
+        };
+        app.observed = codex::Snapshot { online: true, epoch: 1, threads: vec![thread].into(), ..Default::default() };
+        let now = crate::util::now_secs();
+        let state = DeviceState {
+            generated_at: now,
+            codex_version: 1,
+            codex: vec![CodexPreview {
+                id: "shared".into(),
+                name: "Remote".into(),
+                project: "api".into(),
+                activity: codex::Activity::Working,
+                since: now,
+                tail: vec!["› go".into(), "● on it".into()],
+            }],
+            ..Default::default()
+        };
+        app.agent.peers = vec![crate::sync::agent::PeerView {
+            name: "studio".into(),
+            state: Some(state),
+            state_generated_at: Some(now),
+            last_heard: Some(now),
+        }];
+        app.rebuild();
+        assert_eq!(app.rows.iter().filter(|r| r.key.id == "shared").count(), 3, "Claude, Codex here, Codex there");
+        let remote = RowKey { origin: Origin::Codex, device: Some("studio".into()), id: "shared".into() };
+        app.select_row(remote.clone());
+        app.ui.open = true;
+        app.rebuild();
+        assert_eq!(app.cur_row().unwrap().title, "Remote");
+        assert_eq!(app.current_transcript().unwrap(), [Said::You("go".into()), Said::Assistant("on it".into())]);
+        assert!(app.open_codex_here().is_none(), "never asks discovery for the thread here");
+        app.ui.width = 1;
+        assert!(!app.animating(), "no spinner waits on a transcript that can't come");
+        app.agent.peers[0].state.as_mut().unwrap().codex[0].tail.clear();
+        app.rebuild();
+        assert_eq!(app.current_transcript(), Some(&[][..]), "titles only: an empty preview, not a wait");
     }
 
     // Killing the desktop app's embedded claude from outside leaves the
@@ -1707,6 +1782,7 @@ mod app_tests {
             since: 0,
             completed: false,
             cli: false,
+            named: true,
             direct: false,
         }]
         .into();

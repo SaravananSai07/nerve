@@ -125,6 +125,39 @@ close and reopen the panel to retry. The one-shot `--list` and `--dump`
 commands allow five seconds for the server; a large or slow server can
 therefore show more sessions in the TUI than in a one-shot snapshot.
 
+### Sharing Codex previews
+
+Local discovery requires no setup. Sharing is separate and **off by default**.
+After pairing, set a top-level key in the source device's `sync/fleet.toml`
+(before any `[table]`), not in `config.toml`:
+
+```toml
+share_codex = "titles"  # "off" (default), "titles" or "messages"
+```
+
+Keep the source TUI running with automatic Codex discovery. Use compatible
+builds on both devices (0.10.0 or later), including any `nerve sync agent`
+service. The service alone never opens a Codex connection. Allow several
+seconds for configuration reload and the next state update.
+
+- `titles` sends the thread ID, activity and time, project basename and
+  owner-provided title to **all compatible paired peers**. Titles can reveal
+  sensitive details. Without a title, peers get a short ID, not the first
+  prompt used as a local fallback.
+- `messages` also shares up to eight recent user and final assistant snippets
+  **only from the local conversation open in Sessions**. Text may contain
+  secrets or paths. No tool records, pending requests or full history fetch.
+- Both respect `private` folders and `private_sessions` (thread ID or
+  `codex:<id>`). At most 24 sessions fit within a 16 KiB local batch. Large
+  states may omit previews. Pinned servers aren't shared.
+- Set `off` to withdraw previews on the next sync. If the TUI closes, the
+  service expires the source batch after 25 seconds. Updates cannot erase
+  previously delivered data or old encrypted relay events.
+
+Look for the remote device in Sessions or run `nerve sync status`. Remote
+Codex rows are read-only. No remote rename, reply, interrupt, approval,
+terminal focus, notification or hand-off commands are issued.
+
 ## Connect devices
 
 On the first device:

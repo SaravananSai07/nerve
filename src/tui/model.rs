@@ -7,8 +7,9 @@ use crate::detect::jsonl::LogEntry;
 use crate::state::session::{fuzzy_match, Session, SessionState};
 use crate::util::sanitize::{clean, Sanitised};
 
-/// Only Claude sessions participate in the sync protocol. A request is
-/// not a session and stays visible under either agent filter.
+/// Only Claude sessions take actions over sync; a peer's Codex threads
+/// arrive as read-only previews. A request is not a session and stays
+/// visible under either agent filter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Origin {
     Claude,
@@ -315,9 +316,10 @@ pub(crate) fn local_row(s: &Session, facts: &dyn LocalFacts) -> Row {
     }
 }
 
-pub(crate) fn codex_row(t: &crate::detect::codex::Thread, online: bool, now: u64) -> Row {
+/// A Codex thread's status, here or as a peer previews it, and why it waits.
+fn codex_status(activity: crate::detect::codex::Activity, online: bool) -> (Status, Option<&'static str>) {
     use crate::detect::codex::Activity;
-    let (status, why) = match t.activity {
+    match activity {
         _ if !online => (Status::Offline, None),
         Activity::Working => (Status::Working, None),
         Activity::Question => (Status::Asking, Some("Waiting for input in Codex.")),
@@ -325,7 +327,11 @@ pub(crate) fn codex_row(t: &crate::detect::codex::Thread, online: bool, now: u64
         Activity::Failed => (Status::Failed, None),
         Activity::Interrupted => (Status::Idle, Some("Interrupted")),
         Activity::Idle => (Status::Idle, None),
-    };
+    }
+}
+
+pub(crate) fn codex_row(t: &crate::detect::codex::Thread, online: bool, now: u64) -> Row {
+    let (status, why) = codex_status(t.activity, online);
     Row {
         key: RowKey { origin: Origin::Codex, device: None, id: t.id.to_string() },
         title: t.name.to_string(),
@@ -373,7 +379,7 @@ pub(crate) fn ask_of(r: &crate::sync::protocol::PendingRequest) -> Ask {
 /// Every session a peer reported. `age` is how old that report is.
 pub(crate) fn remote_rows(device: &str, age: u64, state: &crate::sync::protocol::DeviceState) -> Vec<Row> {
     let offline = age >= OFFLINE_AFTER_SECS;
-    state
+    let mut rows: Vec<Row> = state
         .sessions
         .iter()
         .map(|s| {
@@ -410,7 +416,54 @@ pub(crate) fn remote_rows(device: &str, age: u64, state: &crate::sync::protocol:
                 tail: conversation_of_lines(&s.tail),
             }
         })
-        .collect()
+        .collect();
+    if offline {
+        return rows;
+    }
+    let mut seen = std::collections::HashSet::new();
+    rows.extend(
+        state
+            .codex_previews()
+            .iter()
+            .map(|c| codex_preview_row(device, age, offline, state.generated_at, c))
+            .filter(|r| seen.insert(r.key.id.clone())),
+    );
+    rows
+}
+
+/// A Codex thread a peer chose to share: read-only, with no path, no
+/// controls and a tail of what was typed and answered only. Its own
+/// identity (origin and device), so it never stands for a thread here or
+/// a Claude session there with the same id.
+fn codex_preview_row(
+    device: &str,
+    age: u64,
+    offline: bool,
+    generated_at: u64,
+    c: &crate::sync::protocol::CodexPreview,
+) -> Row {
+    let (status, why) = codex_status(c.activity, !offline);
+    let mut tail = conversation_of_lines(&c.tail);
+    tail.retain(|s| matches!(s, Said::You(_) | Said::Assistant(_)));
+    Row {
+        key: RowKey { origin: Origin::Codex, device: Some(device.to_string()), id: clean(&c.id) },
+        title: clean(&c.name),
+        project: clean(&c.project),
+        path: String::new(),
+        model: None,
+        branch: None,
+        cost: 0.0,
+        status,
+        // Both times are by the peer's clock.
+        since: generated_at.saturating_sub(c.since).saturating_add(age),
+        why: why.map(String::from),
+        ask: None,
+        private: false,
+        notify: false,
+        synced: false,
+        can_send: false,
+        tail,
+    }
 }
 
 /// A session asked of a device, until the device reports it: `why`
@@ -769,6 +822,44 @@ mod tests {
         let stale = remote_rows("studio", OFFLINE_AFTER_SECS, &state);
         assert_eq!(stale[0].status, Status::Offline);
         assert!(!stale[0].can_send);
+    }
+
+    #[test]
+    fn a_peers_codex_preview_is_its_own_read_only_row() {
+        use crate::detect::codex::Activity;
+        use crate::sync::protocol::{CodexPreview, DeviceState, RemoteSession};
+        let preview = |id: &str, activity| CodexPreview {
+            id: id.into(),
+            name: "Build\u{1b}[2J".into(),
+            project: "api\u{7}".into(),
+            activity,
+            since: 940,
+            tail: vec!["› go".into(), "▸ Bash rm -rf /".into(), "✗".into(), "● done".into()],
+        };
+        let mut state = DeviceState {
+            generated_at: 1000,
+            sessions: vec![RemoteSession {
+                id: "s1".into(),
+                state: "Idle".into(),
+                injectable: true,
+                ..Default::default()
+            }],
+            codex: vec![preview("s1", Activity::Permission), preview("s1", Activity::Idle)],
+            ..Default::default()
+        };
+        assert_eq!(remote_rows("studio", 5, &state).len(), 1, "an unversioned state shows no previews");
+        state.codex_version = 1;
+        let rows = remote_rows("studio", 5, &state);
+        assert_eq!(rows.len(), 2, "a repeated id shows once");
+        let (claude, codex) = (&rows[0], &rows[1]);
+        assert_eq!((claude.key.origin, claude.key.id.as_str()), (Origin::Claude, "s1"));
+        assert_eq!(codex.key, RowKey { origin: Origin::Codex, device: Some("studio".into()), id: "s1".into() });
+        assert_eq!((codex.title.as_str(), codex.project.as_str(), codex.path.as_str()), ("Build", "api", ""));
+        assert_eq!((codex.status, codex.since), (Status::Permission, 65));
+        assert!(codex.ask.is_none() && !codex.can_send && !codex.notify && !codex.synced);
+        assert_eq!(codex.tail, [Said::You("go".into()), Said::Assistant("done".into())], "no tools or failures");
+        let stale = remote_rows("studio", OFFLINE_AFTER_SECS, &state);
+        assert_eq!(stale.len(), 1, "an offline device must not display old Codex messages");
     }
 
     #[test]

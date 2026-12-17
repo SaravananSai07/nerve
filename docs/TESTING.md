@@ -262,6 +262,16 @@ For a manual run, follow [Local Codex sessions](DEPLOYMENT.md#local-codex-sessio
     during submission: no automatic retry. Repeat on a pinned socket and
     standalone writer: neither should offer direct input.
 
+15. On a directly interactive thread press `R`, cancel, then rename. Check
+    the original CLI title and that no turn started. A blank, multiline or
+    over-240-byte name must not be submitted.
+16. Pair two disposable devices via a local relay. Test once with the TUI as
+    publisher and once with a separate service. [Change sharing](DEPLOYMENT.md#sharing-codex-previews)
+    from off to titles to messages, hide one thread, then switch off. Verify
+    both `sync status --json` and the peer's Sessions: no first-prompt title
+    fallback, no tools, only the open chat's tail and no remote shortcuts.
+    Repeat with an older peer; ordinary Claude state should still arrive.
+
 ## 5. Selecting and copying in Sessions
 
 At 80 and 120 columns, click a session with a title longer than the row and

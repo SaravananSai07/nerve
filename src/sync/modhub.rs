@@ -91,6 +91,7 @@ struct Inner {
 
 #[derive(Default)]
 pub(crate) struct ModHub {
+    pub(super) codex: Mutex<super::agent::previews::Previews>,
     inner: Mutex<Inner>,
     wake: Notify,
 }
@@ -385,6 +386,13 @@ async fn handle(mut s: UnixStream, hub: Arc<ModHub>) -> std::io::Result<()> {
             break;
         }
         body.extend_from_slice(&tmp[..n]);
+    }
+    if method == "POST" && path == "/v1/codex" {
+        if body.len() == len && s.peer_cred()?.uid() == nix::unistd::geteuid().as_raw() {
+            hub.codex.lock().unwrap_or_else(|e| e.into_inner()).receive(&body);
+            s.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await?;
+        }
+        return Ok(());
     }
     let json_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let out = hub.route(&method, &path, &json_body).await.to_string();

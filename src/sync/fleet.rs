@@ -75,6 +75,28 @@ pub(crate) struct Fleet {
     pub(crate) folders: Vec<FolderCfg>,
     /// Hours a file a sync replaced or deleted is kept, to undo it.
     pub(crate) keep_versions_hours: u64,
+    /// What peers see of this device's Codex threads, read-only. Only
+    /// this device's opt-in sends anything; receivers need none.
+    #[serde(skip_serializing_if = "CodexShare::is_off")]
+    pub(crate) share_codex: CodexShare,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CodexShare {
+    /// Nothing about Codex leaves this device.
+    #[default]
+    Off,
+    /// Thread titles, project and activity.
+    Titles,
+    /// Those, plus the latest prompts and final replies.
+    Messages,
+}
+
+impl CodexShare {
+    fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -132,6 +154,7 @@ impl Default for Fleet {
             xfer: XferConfig::default(),
             folders: Vec::new(),
             keep_versions_hours: 48,
+            share_codex: CodexShare::Off,
         }
     }
 }
@@ -473,6 +496,21 @@ mod tests {
         let h = Fleet::load(dir.path()).unwrap();
         assert_eq!((h.folders, h.closed, h.keep_versions_hours), (g.folders, vec!["pi".to_string()], 48));
         assert!(std::fs::read_to_string(Fleet::file(dir.path())).unwrap().contains("others = \"inside\""));
+    }
+
+    #[test]
+    fn codex_sharing_is_off_unless_opted_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = Fleet::default();
+        assert_eq!(f.share_codex, CodexShare::Off);
+        f.save(dir.path()).unwrap();
+        assert!(!std::fs::read_to_string(Fleet::file(dir.path())).unwrap().contains("share_codex"));
+        f.share_codex = CodexShare::Messages;
+        f.save(dir.path()).unwrap();
+        assert!(std::fs::read_to_string(Fleet::file(dir.path())).unwrap().contains("share_codex = \"messages\""));
+        assert_eq!(Fleet::load(dir.path()).unwrap().share_codex, CodexShare::Messages);
+        let t: Fleet = toml::from_str("share_codex = \"titles\"").unwrap();
+        assert_eq!(t.share_codex, CodexShare::Titles);
     }
 
     #[test]

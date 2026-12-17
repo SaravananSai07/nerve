@@ -277,6 +277,9 @@ impl App {
     }
 
     pub(super) fn notify_set(&self, key: &RowKey) -> BTreeSet<String> {
+        if key.origin != model::Origin::Claude {
+            return BTreeSet::new();
+        }
         match &key.device {
             None => self.notify_book().finished_to(&key.id).clone(),
             Some(dev) => self
@@ -291,6 +294,9 @@ impl App {
     }
 
     pub(super) fn set_notify(&mut self, key: &RowKey, set: BTreeSet<String>) -> bool {
+        if key.origin != model::Origin::Claude {
+            return false;
+        }
         if self.sync.is_none() {
             self.book.set_session(&key.id, set);
             return self.save_book();
@@ -581,7 +587,13 @@ impl App {
         }
         self.remote.said.retain(|k, _| self.rows.iter().any(|r| r.key == *k));
         let open = self.ui.open && self.ui.page == crate::tui::Page::Sessions;
-        let Some(row) = self.cur_row().filter(|r| open && !r.is_local()) else { return };
+        // Only a Claude session has a transcript to fetch: a peer's Codex
+        // preview is all it shares, and a fetch by its id could reach a
+        // Claude session there with the same id.
+        let Some(row) = self.cur_row().filter(|r| open && !r.is_local() && r.key.origin == model::Origin::Claude)
+        else {
+            return;
+        };
         if matches!(row.status, Status::Offline | Status::Starting | Status::NotStarted) {
             return;
         }

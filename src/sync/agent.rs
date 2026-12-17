@@ -43,6 +43,7 @@ use crate::util::spawn_named;
 
 mod approvals;
 mod folder_sync;
+pub(super) mod previews;
 mod publish;
 use crate::detect::jsonl;
 use publish::{tail_lines, Alerts};
@@ -67,6 +68,7 @@ pub(crate) struct PeerView {
 pub(crate) struct SyncView {
     pub(crate) me: String,
     pub(crate) running: bool,
+    pub(crate) sharing_codex: bool,
     pub(crate) error: Option<String>,
     pub(crate) relays: Vec<RelayHealth>,
     pub(crate) peers: Vec<PeerView>,
@@ -173,10 +175,16 @@ type Blobs = Arc<Mutex<VecDeque<(String, String, String)>>>;
 pub(crate) struct AgentHandle {
     pub(crate) view: Arc<Mutex<SyncView>>,
     blobs: Blobs,
+    preview: previews::Input,
     tx: UnboundedSender<(String, Request)>,
 }
 
 impl AgentHandle {
+    /// Refresh a single shared slot, never queue transcripts or pass controls.
+    pub(crate) fn observe_codex(&self, snapshot: &crate::detect::codex::Snapshot, open: Option<&str>) {
+        self.preview.observe(snapshot, open);
+    }
+
     /// File `r`; returns the id its outcome line will name.
     pub(crate) fn request(&self, r: Request) -> String {
         let id = protocol::new_id();
@@ -262,6 +270,7 @@ pub(crate) fn agent_alive(sync_dir: &Path) -> bool {
 pub(crate) fn spawn(ctx: Ctx) -> std::io::Result<AgentHandle> {
     let view = Arc::new(Mutex::new(SyncView {
         me: ctx.fleet.device.clone(),
+        sharing_codex: ctx.fleet.share_codex != fleet::CodexShare::Off,
         private: ctx.fleet.private.clone(),
         private_sessions: ctx.fleet.private_sessions.clone(),
         notify: NotifyBook::load(ctx.paths.config_dir()),
@@ -272,6 +281,8 @@ pub(crate) fn spawn(ctx: Ctx) -> std::io::Result<AgentHandle> {
     let v = view.clone();
     let blobs = Blobs::default();
     let b = blobs.clone();
+    let preview = previews::Input::default();
+    let input = preview.clone();
     std::thread::Builder::new().name("nerve-sync".into()).spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(rt) => rt,
@@ -282,9 +293,9 @@ pub(crate) fn spawn(ctx: Ctx) -> std::io::Result<AgentHandle> {
                 return;
             }
         };
-        rt.block_on(run(ctx, v, b, rx));
+        rt.block_on(run(ctx, v, b, rx, input));
     })?;
-    Ok(AgentHandle { view, blobs, tx })
+    Ok(AgentHandle { view, blobs, tx, preview })
 }
 
 /// What discovery keeps between scans.
@@ -413,7 +424,13 @@ fn backoff(failures: u32) -> Duration {
 
 const RETRY_MAX: Duration = Duration::from_secs(120);
 
-async fn run(mut ctx: Ctx, view: Arc<Mutex<SyncView>>, blobs: Blobs, mut rx: UnboundedReceiver<(String, Request)>) {
+async fn run(
+    mut ctx: Ctx,
+    view: Arc<Mutex<SyncView>>,
+    blobs: Blobs,
+    mut rx: UnboundedReceiver<(String, Request)>,
+    input: previews::Input,
+) {
     let since_file = ctx.sync_dir.join("since");
     let since = std::fs::read_to_string(&since_file)
         .ok()
@@ -546,6 +563,11 @@ async fn run(mut ctx: Ctx, view: Arc<Mutex<SyncView>>, blobs: Blobs, mut rx: Unb
             }
             r = rx.recv() => {
                 let Some((id, r)) = r else {
+                    if a.ctx.long_lived() && a.ctx.fleet.share_codex != fleet::CodexShare::Off {
+                        a.ctx.fleet.share_codex=fleet::CodexShare::Off;
+                        a.publish_now=true;
+                        let _=tokio::time::timeout(Duration::from_millis(500),a.maybe_publish()).await;
+                    }
                     a.t.disconnect().await;
                     return;
                 };
@@ -585,6 +607,9 @@ async fn run(mut ctx: Ctx, view: Arc<Mutex<SyncView>>, blobs: Blobs, mut rx: Unb
                 if last_scan.elapsed() >= SCAN_EVERY {
                     last_scan = Instant::now();
                     a.scan().await;
+                    if a.ctx.fleet.share_codex != fleet::CodexShare::Off && !a.peers.is_empty() {
+                        input.forward(&a.ctx.fleet,&a.ctx.sync_dir,a.hub.as_deref()).await;
+                    }
                 }
                 if last_health.elapsed() >= HEALTH_EVERY {
                     last_health = Instant::now();
@@ -1005,23 +1030,41 @@ impl Agent {
             return;
         }
         self.fleet_mtime = m;
-        let Some(f) = Fleet::load(&self.ctx.sync_dir) else { return };
+        let Some(f) = Fleet::load(&self.ctx.sync_dir) else {
+            self.ctx.fleet.share_codex = fleet::CodexShare::Off;
+            if let Ok(mut v) = self.view.lock() {
+                v.sharing_codex = false;
+            }
+            return;
+        };
         let peers = f.peer_keys();
-        let added: Vec<String> =
-            peers.iter().filter(|(_, k)| !self.peers.iter().any(|(_, o)| o == k)).map(|(n, _)| n.clone()).collect();
         for r in f.relays.iter().filter(|r| !self.ctx.fleet.relays.contains(r)) {
             let _ = self.t.client.add_relay(r.as_str()).await;
             let _ = self.t.client.connect_relay(r.as_str()).await;
         }
         if let Ok(mut v) = self.view.lock() {
+            v.sharing_codex = f.share_codex != fleet::CodexShare::Off;
             v.private = f.private.clone();
             v.private_sessions = f.private_sessions.clone();
             v.bulk_over = f.xfer.bulk_over;
         }
+        if self.ctx.fleet.share_codex != f.share_codex
+            || self.ctx.fleet.private != f.private
+            || self.ctx.fleet.private_sessions != f.private_sessions
+        {
+            if let Some(hub) = &self.hub {
+                hub.codex.lock().unwrap_or_else(|e| e.into_inner()).receive(b"[]");
+            }
+        }
         self.ctx.fleet = f;
         self.folders_follow_fleet();
         self.share_names();
-        if !added.is_empty() || peers.len() != self.peers.len() {
+        if peers != self.peers {
+            // A new key must advertise its own capabilities, even when it
+            // takes over an existing device name. Never reuse the old state.
+            if let Ok(mut v) = self.view.lock() {
+                v.peers.retain(|p| peers.iter().any(|pair| pair.0 == p.name && self.peers.contains(pair)));
+            }
             self.peers = peers;
             let mut authors: Vec<PublicKey> = self.peers.iter().map(|(_, k)| *k).collect();
             authors.push(self.t.keys.public_key());
@@ -1035,8 +1078,6 @@ impl Agent {
                         v.peers.push(PeerView { name: n.clone(), ..Default::default() });
                     }
                 }
-                let names: Vec<String> = self.peers.iter().map(|(n, _)| n.clone()).collect();
-                v.peers.retain(|p| names.contains(&p.name));
             }
             self.publish_now = true;
             self.last_publish = None;

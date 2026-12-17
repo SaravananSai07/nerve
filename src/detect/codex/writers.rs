@@ -308,11 +308,12 @@ impl Writers {
             if let Some(r) = owner {
                 // Keep the owner's verified title (explicit name or preview)
                 // for when it yields this thread back to the writer.
-                if r.name.as_str() != untitled(r.id.as_str()) {
-                    if let Some(t) = writer.thread.as_mut() {
+                if let Some(t) = writer.thread.as_mut() {
+                    t.named = r.named;
+                    if r.named || r.name.as_str() != untitled(r.id.as_str()) {
                         t.name = r.name.clone();
+                        writer.title = Title::Found;
                     }
-                    writer.title = Title::Found;
                 }
                 continue;
             }
@@ -422,6 +423,7 @@ fn header(file: &File, path: &Path, since: u64) -> Option<Thread> {
         completed: false,
         cli: m["source"] == "cli",
         // A rollout writer has no app-server control path.
+        named: false,
         direct: false,
     })
 }

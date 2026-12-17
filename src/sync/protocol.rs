@@ -385,6 +385,62 @@ pub(crate) struct DeviceState {
     /// peers never get it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) invite: Option<String>,
+    /// The preview version we can read; absent on older devices.
+    /// Receivers read only versions they know, so the envelope keeps v2.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) codex_version: u8,
+    /// Read-only Codex threads, sent only when its owner opted in.
+    #[serde(default, deserialize_with = "lenient_codex", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) codex: Vec<CodexPreview>,
+}
+
+/// The Codex preview shape this build reads.
+pub(crate) const CODEX_VERSION: u8 = 1;
+pub(crate) const MAX_PREVIEWS: usize = 24;
+
+impl DeviceState {
+    /// Codex previews in a shape this build knows; none otherwise.
+    pub(crate) fn codex_previews(&self) -> &[CodexPreview] {
+        if self.codex_version == CODEX_VERSION {
+            &self.codex
+        } else {
+            &[]
+        }
+    }
+}
+
+fn is_zero(n: &u8) -> bool {
+    *n == 0
+}
+
+/// A preview this build can't read (another version, a new activity) is
+/// dropped alone, never failing the whole state.
+fn lenient_codex<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<CodexPreview>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|v| {
+                let mut p: CodexPreview = serde_json::from_value(v).ok()?;
+                p.tail.truncate(TAIL_LINES);
+                Some(p)
+            })
+            .take(MAX_PREVIEWS)
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// One Codex thread as peers see it: no cwd and nothing to act on.
+/// `tail` holds only "› text" (the user) and "● text" (final answers).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct CodexPreview {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) project: String,
+    pub(crate) activity: crate::detect::codex::Activity,
+    pub(crate) since: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tail: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -847,6 +903,40 @@ mod tests {
         assert!(json.starts_with(r#"{"t":"job_update""#), "{json}");
         let state = serde_json::to_value(DeviceState::default()).unwrap();
         assert!(state.get("jobs").is_some(), "{state}");
+    }
+
+    #[test]
+    fn codex_previews_are_additive_and_versioned() {
+        let legacy = serde_json::to_value(DeviceState::default()).unwrap();
+        assert!(legacy.get("codex").is_none() && legacy.get("codex_version").is_none(), "{legacy}");
+        let old: DeviceState = serde_json::from_value(legacy).unwrap();
+        assert!(old.codex_previews().is_empty());
+
+        let p = CodexPreview {
+            id: "t1".into(),
+            name: "Billing".into(),
+            project: "app".into(),
+            activity: crate::detect::codex::Activity::Working,
+            since: 5,
+            tail: vec!["› fix it".into(), "● done".into()],
+        };
+        let st = DeviceState { codex_version: CODEX_VERSION, codex: vec![p.clone()], ..Default::default() };
+        let e = Envelope::new("mini", Body::State(Box::new(st)));
+        let Body::State(back) = Envelope::decode(&e.encode()).unwrap().body else { panic!() };
+        assert_eq!(back.codex_previews(), std::slice::from_ref(&p));
+
+        let mut v = serde_json::to_value(&*back).unwrap();
+        assert!(v.to_string().contains(r#""activity":"working""#), "{v}");
+        v["codex_version"] = 2.into();
+        let newer: DeviceState = serde_json::from_value(v.clone()).unwrap();
+        assert!(newer.codex_previews().is_empty(), "unknown versions are not misread");
+
+        v["codex_version"] = 1.into();
+        v["codex"] = serde_json::json!([{"id":"x","activity":"pondering"}, v["codex"][0].clone()]);
+        let mixed: DeviceState = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(mixed.codex_previews(), [p], "an unreadable preview is dropped alone");
+        v["codex"] = "garbage".into();
+        assert!(serde_json::from_value::<DeviceState>(v).unwrap().codex.is_empty());
     }
 
     #[test]

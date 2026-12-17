@@ -61,10 +61,11 @@ reply, Codex can add it to that work instead of starting a separate turn.
 Use **`R` Rename** to change the title in Codex without starting a turn.
 Answer questions and permissions in Codex itself. Standalone writers,
 pinned servers and sessions without verified direct input stay read-only.
-Nerve never syncs Codex conversations or notifications to other devices;
-there is no hand-off, remote viewing or cost estimate. Confirmed changes
-can notify this device while nerve is running, not on initial connection
-or reconnect.
+
+Codex stays on this device by default. To show **read-only previews** on
+paired devices, [opt in on the source](docs/DEPLOYMENT.md#sharing-codex-previews).
+Titles and short message previews are separate choices. Notifications stay
+local. Remote control, hand-off and cost estimates aren't available for Codex.
 
 ## Keybindings
 

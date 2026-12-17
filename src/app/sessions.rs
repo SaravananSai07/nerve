@@ -864,6 +864,7 @@ mod tests {
             since: 0,
             completed: false,
             cli: false,
+            named: true,
             direct: true,
         }]
         .into();
