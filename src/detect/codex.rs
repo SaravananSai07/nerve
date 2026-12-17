@@ -131,7 +131,16 @@ fn field(v: &Value, limit: usize) -> Option<Sanitised> {
 
 fn metadata(t: &Value, expected: &str) -> Option<Thread> {
     // An internal helper is not another conversation in the user's inbox.
-    if t["id"] != expected || t["source"].get("subAgent").is_some() || !t["parentThreadId"].is_null() {
+    // Codex 0.178 runs its title generator as a top-level ephemeral thread
+    // that looks like a CLI one; only its exact threadSource tells it apart.
+    let origin = &t["threadSource"];
+    if t["id"] != expected
+        || t["source"].get("subAgent").is_some()
+        || t["source"].get("subagent").is_some()
+        || !t["parentThreadId"].is_null()
+        || origin == "subagent"
+        || origin == "thread_title"
+    {
         return None;
     }
     let status = &t["status"];
@@ -1205,5 +1214,31 @@ mod tests {
             drop(c);
         };
         timeout(Duration::from_secs(5), async { tokio::join!(server, client) }).await.unwrap();
+    }
+
+    // Shape recorded from Codex 0.178 thread/read: a title helper and the
+    // user's own thread differ only in threadSource.
+    #[test]
+    fn thread_title_helpers_are_hidden_but_user_threads_are_not() {
+        let row = |origin: Value| {
+            let mut t = json!({"id":"a","source":"vscode","originator":"codex-tui","parentThreadId":null,
+                "ephemeral":true,"preview":"","name":null,"status":{"type":"idle"}});
+            if !origin.is_null() {
+                t["threadSource"] = origin;
+            }
+            metadata(&t, "a")
+        };
+        assert!(row(json!("thread_title")).is_none());
+        assert!(row(json!("subagent")).is_none());
+        let user = row(json!("user")).unwrap();
+        assert_eq!((user.name.as_str(), user.activity), ("Codex · a", Activity::Idle));
+        // Legacy (absent), unknown and look-alike values stay visible.
+        for origin in [Value::Null, json!("Thread_Title"), json!("thread_title_v2"), json!(["thread_title"])] {
+            assert!(row(origin).is_some());
+        }
+        let fork = json!({"id":"a","forkedFromId":"b","threadSource":"user","status":{"type":"active"}});
+        assert!(metadata(&fork, "a").is_some());
+        let sub = json!({"id":"a","source":{"subagent":"review"},"status":{"type":"active"}});
+        assert!(metadata(&sub, "a").is_none());
     }
 }

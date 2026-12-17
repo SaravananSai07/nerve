@@ -275,6 +275,8 @@ fn header(file: &File, path: &Path, since: u64) -> Option<Thread> {
         || !m["source"]["subAgent"].is_null()
         || !m["parent_thread_id"].is_null()
         || m["thread_source"] == "subagent"
+        || m["thread_source"] == "thread_title"
+        || m["threadSource"] == "thread_title"
     {
         return None;
     }
@@ -549,5 +551,30 @@ mod tests {
         let mut alone = Snapshot::default();
         writers.add_to(&mut alone, None);
         assert_eq!(alone.threads[0].name.as_str(), "Renamed");
+    }
+
+    #[test]
+    fn header_rejects_only_exact_thread_title_helpers() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rollout-time-example.jsonl");
+        let read = |extra: Value| {
+            let mut meta = json!({"id":"example","cwd":"/work","source":"vscode","originator":"codex-tui"});
+            meta.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            std::fs::write(&path, format!("{}\n", json!({"type":"session_meta","payload":meta}))).unwrap();
+            header(&File::open(&path).unwrap(), &path, 0)
+        };
+        assert!(read(json!({"thread_source":"thread_title"})).is_none());
+        assert!(read(json!({"threadSource":"thread_title"})).is_none());
+        assert!(read(json!({"thread_source":"subagent"})).is_none());
+        for ok in [
+            json!({}),
+            json!({"thread_source":"user"}),
+            json!({"threadSource":"user","ephemeral":true}),
+            json!({"thread_source":"Thread_Title"}),
+            json!({"forked_from_id":"other","thread_source":"user"}),
+        ] {
+            assert!(read(ok).is_some());
+        }
     }
 }
