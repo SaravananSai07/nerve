@@ -12,11 +12,10 @@ use serde::{Deserialize, Serialize};
 use crate::detect::codex::Snapshot;
 use crate::state::session::Said;
 use crate::sync::fleet::{self, CodexShare, Fleet};
-use crate::sync::protocol::{CodexPreview, TAIL_LINES};
+use crate::sync::protocol::{CodexPreview, MAX_PREVIEWS as MAX_SESSIONS, TAIL_LINES};
 use crate::util::sanitize::Sanitised;
 
 const MAX_BYTES: usize = 16 * 1024;
-use crate::sync::protocol::MAX_PREVIEWS as MAX_SESSIONS;
 const MAX_ID: usize = 128;
 const MAX_NAME: usize = 240;
 const MAX_PROJECT: usize = 128;
@@ -393,6 +392,103 @@ mod tests {
         assert!(p.visible(&f).is_empty());
         p.receive(b"not json");
         assert!(p.visible(&f).is_empty());
+    }
+
+    // 0.11: a viewer without the device lock reaches the separate service
+    // over the real owner socket; the service only shows a batch encoded
+    // under its own policy.
+    #[test]
+    fn viewer_reaches_a_separate_service_over_the_owner_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("open")).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let dir = tmp.path().join("sync");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (link.join("sub"), tmp.path().join("open"));
+        let mut s = snap(vec![thread("a", a.to_str().unwrap()), thread("b", b.to_str().unwrap())]);
+        s.chat =
+            Some(("a".into(), Arc::from(vec![Said::You("ship secret".into()), Said::Assistant("shipped".into())])));
+        let titles = fleet(CodexShare::Titles);
+        let open = fleet(CodexShare::Messages);
+        let mut guarded = fleet(CodexShare::Messages);
+        guarded.private = vec![real.to_string_lossy().into_owned()];
+        let has = |bytes: &[u8], needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let hub = Arc::new(crate::sync::modhub::ModHub::default());
+            let path = crate::sync::modhub::socket_path(&dir);
+            let server = tokio::spawn(crate::sync::modhub::serve(path.clone(), hub.clone()));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while tokio::net::UnixStream::connect(&path).await.is_err() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("service listening");
+            let post = |bytes: Vec<u8>| {
+                let dir = dir.clone();
+                async move {
+                    tokio::time::timeout(Duration::from_secs(2), send(&dir, &bytes))
+                        .await
+                        .expect("bounded")
+                        .expect("delivered");
+                }
+            };
+            let seen = |f: &Fleet| hub.codex.lock().unwrap().visible(f);
+
+            // Titles: names only, no messages anywhere on the wire.
+            let bytes = encode(&s, &titles);
+            assert!(!bytes.is_empty() && !has(&bytes, b"secret"));
+            post(bytes).await;
+            let v = seen(&titles);
+            assert_eq!(v.len(), 2);
+            assert!(v.iter().all(|p| p.tail.is_empty() && p.name == "Fix billing"));
+            assert!(!serde_json::to_string(&v).unwrap().contains("secret"));
+
+            // Messages under an identical policy.
+            post(encode(&s, &open)).await;
+            let v = seen(&open);
+            let a_row = v.iter().find(|p| p.id == "a").expect("a shared");
+            assert_eq!(a_row.tail, ["› ship secret", "● shipped"]);
+            assert!(seen(&titles).is_empty(), "other share level");
+            // Service now has a private folder that `a` reaches through a
+            // symlink; the old batch never checked it, so nothing shows.
+            assert!(seen(&guarded).is_empty(), "stale policy batch must not leak");
+
+            // Refreshed under the new policy: the linked cwd is resolved.
+            post(encode(&s, &guarded)).await;
+            let ids: Vec<_> = seen(&guarded).into_iter().map(|p| p.id).collect();
+            assert_eq!(ids, ["b"]);
+
+            // Sharing off: an empty batch clears what the service holds.
+            let bytes = encode(&s, &fleet(CodexShare::Off));
+            assert!(bytes.is_empty());
+            post(bytes).await;
+            assert!(seen(&guarded).is_empty() && seen(&open).is_empty());
+            assert!(hub.codex.lock().unwrap().latest.is_none(), "cleared");
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn input_keeps_only_the_open_chat() {
+        let mut s = snap(vec![thread("a", "/srv/a")]);
+        s.chat = Some(("a".into(), Arc::from(vec![Said::You("hi".into())])));
+        let input = Input::default();
+        let kept = |open: Option<&str>| {
+            input.observe(&s, open);
+            let slot = input.0.lock().unwrap();
+            let (_, held) = slot.as_ref().expect("observed");
+            assert_eq!(held.threads.len(), 1);
+            held.chat.as_ref().map(|(id, _)| id.as_str().to_owned())
+        };
+        assert_eq!(kept(Some("a")).as_deref(), Some("a"));
+        assert_eq!(kept(Some("b")), None, "another open thread");
+        assert_eq!(kept(None), None, "nothing open");
     }
 
     #[test]

@@ -1017,7 +1017,8 @@ impl App {
             filter: self.ui.filter,
             codex_online: (!self.observed.threads.is_empty()
                 || (self.config.codex.enabled && self.config.codex.socket.is_some()))
-            .then_some(self.observed.online),
+            .then_some(self.observed.online)
+            .or_else(|| self.rows.iter().any(|r| r.key.origin == model::Origin::Codex).then_some(true)),
             cur: self.ui.cur.as_ref(),
             open: self.ui.open,
             find: self.ui.find.as_deref(),
