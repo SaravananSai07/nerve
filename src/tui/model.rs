@@ -1,15 +1,36 @@
 //! What the screens draw: every session nerve can see, here and on the
-//! other devices, in one shape. Rebuilt each frame from discovery and the
+//! other devices, in one shape. Rebuilt on change from discovery and the
 //! sync agent's view. Pure, so the rules are testable without a terminal.
 
+use crate::config::Grouping;
 use crate::detect::jsonl::LogEntry;
 use crate::state::session::{fuzzy_match, Session, SessionState};
 use crate::util::sanitize::{clean, Sanitised};
 
-/// A session's identity: its device (None for this one) and id. The
+/// Only Claude sessions participate in the sync protocol. A request is
+/// not a session and stays visible under either agent filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Origin {
+    Claude,
+    Codex,
+    Request,
+}
+
+impl Origin {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::Request => "Device",
+        }
+    }
+}
+
+/// A row's identity: origin, device (None for this one) and native id. The
 /// cursor holds one, so a re-sort never swaps the session under it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RowKey {
+    pub(crate) origin: Origin,
     pub(crate) device: Option<String>,
     pub(crate) id: String,
 }
@@ -133,7 +154,7 @@ pub(crate) fn conversation_of_lines(lines: &[String]) -> Vec<Said> {
 fn without_repeats(said: impl Iterator<Item = Said>) -> Vec<Said> {
     let mut out: Vec<Said> = Vec::new();
     for s in said {
-        let repeat = matches!(s, Said::Claude(_) | Said::You(_)) && out.contains(&s);
+        let repeat = matches!(s, Said::Assistant(_) | Said::You(_)) && out.contains(&s);
         if !repeat {
             out.push(s);
         }
@@ -141,13 +162,7 @@ fn without_repeats(said: impl Iterator<Item = Said>) -> Vec<Said> {
     out
 }
 
-/// One line of a transcript.
-#[derive(Clone, Debug, PartialEq, Hash)]
-pub(crate) enum Said {
-    You(String),
-    Claude(String),
-    Tool(String),
-}
+pub(crate) use crate::state::session::Said;
 
 impl Said {
     /// Successful tool results and finished turns stay out: the panel
@@ -155,12 +170,12 @@ impl Said {
     fn from_entry(e: &LogEntry) -> Option<Self> {
         Some(match e {
             LogEntry::UserText(t) => return Self::typed(t.as_str()),
-            LogEntry::AssistantText(t) => Self::Claude(t.as_str().to_string()),
+            LogEntry::AssistantText(t) => Self::Assistant(t.as_str().to_string()),
             LogEntry::ToolUse { name, detail } => {
                 Self::Tool(format!("{} {}", name.as_str(), detail.as_str()).trim().to_string())
             }
-            LogEntry::ToolResult { is_error: true, snippet } => Self::Tool(format!("Failed: {}", snippet.as_str())),
-            LogEntry::Result { is_error: true } => Self::Tool("Turn failed".into()),
+            LogEntry::ToolResult { is_error: true, snippet } => Self::Failure(format!("Failed: {}", snippet.as_str())),
+            LogEntry::Result { is_error: true } => Self::Failure("Turn failed".into()),
             LogEntry::ToolResult { .. } | LogEntry::Result { .. } => return None,
         })
     }
@@ -175,9 +190,9 @@ impl Said {
             return Self::typed(&t);
         }
         rest("●")
-            .map(Self::Claude)
+            .map(Self::Assistant)
             .or_else(|| rest("▸").map(Self::Tool))
-            .or_else(|| line.starts_with('✗').then(|| Self::Tool("Turn failed".into())))
+            .or_else(|| line.starts_with('✗').then(|| Self::Failure("Turn failed".into())))
     }
 
     /// What a person typed, without the text Claude Code adds to a user
@@ -226,6 +241,7 @@ pub(crate) struct Row {
     pub(crate) title: String,
     pub(crate) project: String,
     pub(crate) path: String,
+    pub(crate) model: Option<String>,
     pub(crate) branch: Option<String>,
     /// Claude's own figure when known, else nerve's estimate.
     pub(crate) cost: f64,
@@ -280,13 +296,14 @@ pub(crate) fn local_row(s: &Session, facts: &dyn LocalFacts) -> Row {
     }
     let path = Sanitised::new(s.cwd.to_string_lossy());
     Row {
-        key: RowKey { device: None, id: s.id.as_str().to_string() },
+        key: RowKey { origin: Origin::Claude, device: None, id: s.id.as_str().to_string() },
         title: s.name().as_str().to_string(),
         project: s.project_dir().to_string(),
         private: facts.private(s.id.as_str(), &s.cwd),
         notify: facts.notify(s.id.as_str()),
         can_send: facts.can_send(s.id.as_str()),
         synced: facts.synced(&s.cwd),
+        model: s.official.as_ref().and_then(|u| u.model.as_ref()).map(ToString::to_string),
         branch: s.branch.as_ref().map(|b| b.as_str().to_string()),
         cost: s.cost_usd(),
         since: since_local(s, status),
@@ -294,6 +311,37 @@ pub(crate) fn local_row(s: &Session, facts: &dyn LocalFacts) -> Row {
         status,
         why,
         ask,
+        tail: Vec::new(),
+    }
+}
+
+pub(crate) fn codex_row(t: &crate::detect::codex::Thread, online: bool, now: u64) -> Row {
+    use crate::detect::codex::Activity;
+    let (status, why) = match t.activity {
+        _ if !online => (Status::Offline, None),
+        Activity::Working => (Status::Working, None),
+        Activity::Question => (Status::Asking, Some("Waiting for input in Codex.")),
+        Activity::Permission => (Status::Permission, Some("Waiting for permission in Codex.")),
+        Activity::Failed => (Status::Failed, None),
+        Activity::Interrupted => (Status::Idle, Some("Interrupted")),
+        Activity::Idle => (Status::Idle, None),
+    };
+    Row {
+        key: RowKey { origin: Origin::Codex, device: None, id: t.id.to_string() },
+        title: t.name.to_string(),
+        project: crate::state::session::project_dir(std::path::Path::new(t.cwd.as_str())).to_string(),
+        path: clean(crate::paths::tilde(t.cwd.as_str())),
+        model: t.model.as_ref().map(ToString::to_string),
+        branch: t.branch.as_ref().map(ToString::to_string),
+        cost: 0.0,
+        status,
+        since: now.saturating_sub(t.since),
+        why: why.map(String::from),
+        ask: None,
+        private: false,
+        notify: false,
+        synced: false,
+        can_send: false,
         tail: Vec::new(),
     }
 }
@@ -344,10 +392,11 @@ pub(crate) fn remote_rows(device: &str, age: u64, state: &crate::sync::protocol:
             };
             let since = s.active_age_secs.map(|a| a as u64).unwrap_or(0) + age;
             Row {
-                key: RowKey { device: Some(device.to_string()), id: s.id.clone() },
+                key: RowKey { origin: Origin::Claude, device: Some(device.to_string()), id: s.id.clone() },
                 title: clean(&s.name),
                 project: crate::state::session::project_dir(std::path::Path::new(&s.cwd)).to_string(),
                 path: clean(&s.cwd),
+                model: None,
                 branch: s.branch.as_deref().map(clean),
                 cost: s.cost_usd,
                 status,
@@ -381,6 +430,7 @@ pub(crate) fn start_row(
         title: crate::util::text::truncate_graphemes(first, 60),
         project: crate::state::session::project_dir(std::path::Path::new(&dir)).to_string(),
         path: dir,
+        model: None,
         branch: None,
         cost: 0.0,
         status,
@@ -415,10 +465,11 @@ pub(crate) fn approval_row(
         Asked::Folder { set, lands, .. } => (set.name.clone(), lands.clone()),
     };
     Row {
-        key: RowKey { device: holder.map(String::from), id: a.id.clone() },
+        key: RowKey { origin: Origin::Request, device: holder.map(String::from), id: a.id.clone() },
         title: clean(&title),
         project: clean(&project),
         path: clean(&path),
+        model: None,
         branch: None,
         cost: 0.0,
         status: Status::Request,
@@ -433,34 +484,71 @@ pub(crate) fn approval_row(
     }
 }
 
-/// The list as shown: grouped, ordered, filtered by `query` (letters in
-/// order, case-insensitive, against title, project, path and device).
-/// Needs you: longest waiting first. Working: longest running first.
-/// Idle: most recent first, offline ones last.
-pub(crate) fn arrange<'a>(rows: &'a [Row], query: Option<&str>) -> Vec<(Band, Vec<&'a Row>)> {
+/// An ordered projection, shared by navigation and both list widths. The
+/// indices live exactly as long as the App's current row snapshot.
+#[derive(Debug)]
+pub(crate) struct Group {
+    pub(crate) title: String,
+    pub(crate) rows: Vec<usize>,
+}
+
+pub(crate) fn arrange(rows: &[Row], grouping: Grouping, filter: Option<Origin>, query: Option<&str>) -> Vec<Group> {
     let query = query.map(str::to_lowercase).filter(|q| !q.is_empty());
-    let shown = |r: &&Row| {
+    let shown = |r: &Row| {
+        if r.key.origin != Origin::Request && filter.is_some_and(|f| f != r.key.origin) {
+            return false;
+        }
         query.as_ref().is_none_or(|q| {
+            let agent = r.key.origin.label();
+            if matches!(q.as_str(), "claude" | "codex") {
+                return agent.eq_ignore_ascii_case(q);
+            }
             let dev = r.key.device.as_deref().unwrap_or("");
-            [r.title.as_str(), &r.project, &r.path, dev].iter().any(|t| fuzzy_match(q, t))
+            [r.title.as_str(), &r.project, &r.path, dev, agent].iter().any(|t| fuzzy_match(q, t))
         })
     };
-    [Band::Need, Band::Working, Band::Idle]
-        .into_iter()
-        .filter_map(|band| {
-            let mut list: Vec<&Row> = rows.iter().filter(shown).filter(|r| r.status.band() == band).collect();
-            match band {
-                Band::Need | Band::Working => {
-                    list.sort_by(|a, b| b.since.cmp(&a.since).then_with(|| a.key.id.cmp(&b.key.id)))
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Section<'a> {
+        Priority(Band),
+        Agent(Origin),
+        Project(&'a str, &'a Option<String>, &'a str),
+    }
+    let section = |i: &usize| {
+        let r = &rows[*i];
+        let band = r.status.band();
+        match grouping {
+            _ if band == Band::Need => Section::Priority(Band::Need),
+            Grouping::Priority => Section::Priority(band),
+            Grouping::Agent => Section::Agent(r.key.origin),
+            Grouping::Project => Section::Project(&r.project, &r.key.device, &r.path),
+        }
+    };
+    let mut indices: Vec<_> = (0..rows.len()).filter(|&i| shown(&rows[i])).collect();
+    indices.sort_unstable_by_key(|i| {
+        let r = &rows[*i];
+        let band = r.status.band();
+        let age = if band == Band::Idle { r.since } else { u64::MAX - r.since };
+        (section(i), band, r.status == Status::Offline, age, &r.key.id, r.key.origin, &r.key.device)
+    });
+    indices
+        .chunk_by(|a, b| section(a) == section(b))
+        .map(|group| {
+            let title = match section(&group[0]) {
+                Section::Priority(b) => b.title().into(),
+                Section::Agent(Origin::Claude) => "Claude Code".into(),
+                Section::Agent(a) => a.label().into(),
+                Section::Project(name, device, path) => {
+                    let mut label = name.to_owned();
+                    if let Some(dev) = device {
+                        label.push_str(&format!(" on {dev}"));
+                    }
+                    if !path.is_empty() && path != name {
+                        label.push_str(&format!("  {path}"));
+                    }
+                    label
                 }
-                Band::Idle => list.sort_by(|a, b| {
-                    (a.status == Status::Offline)
-                        .cmp(&(b.status == Status::Offline))
-                        .then(a.since.cmp(&b.since))
-                        .then_with(|| a.key.id.cmp(&b.key.id))
-                }),
-            }
-            (!list.is_empty()).then_some((band, list))
+            };
+            Group { title, rows: group.to_vec() }
         })
         .collect()
 }
@@ -496,7 +584,10 @@ pub(crate) fn headline(rows: &[Row]) -> (String, String) {
     }
     let working = rows.iter().filter(|r| r.status == Status::Working).count();
     let sub = match working {
-        0 if rows.is_empty() => "Sessions appear here as soon as Claude Code starts.".to_string(),
+        0 if rows.is_empty() => "Start a Claude Code or Codex conversation to see it here.".to_string(),
+        0 if rows.iter().any(|r| matches!(r.status, Status::Offline | Status::Gone)) => {
+            "No sessions reporting work.".into()
+        }
         0 => "Every session is idle.".to_string(),
         1 => "One session is working.".to_string(),
         n => format!("{} sessions are working.", count(n)),
@@ -529,10 +620,11 @@ fn long_age(secs: u64) -> String {
 #[cfg(test)]
 fn row_for_test(id: &str, device: Option<&str>, status: Status, since: u64) -> Row {
     Row {
-        key: RowKey { device: device.map(String::from), id: id.into() },
+        key: RowKey { origin: Origin::Claude, device: device.map(String::from), id: id.into() },
         title: format!("task {id}"),
         project: id.into(),
         path: format!("/w/{id}"),
+        model: None,
         branch: None,
         cost: 0.0,
         status,
@@ -551,8 +643,11 @@ fn row_for_test(id: &str, device: Option<&str>, status: Status, since: u64) -> R
 mod tests {
     use super::*;
 
-    fn ids<'a>(bands: &[(Band, Vec<&'a Row>)]) -> Vec<(Band, Vec<&'a str>)> {
-        bands.iter().map(|(b, rows)| (*b, rows.iter().map(|r| r.key.id.as_str()).collect())).collect()
+    fn ids<'a>(rows: &'a [Row], query: Option<&str>) -> Vec<(Band, Vec<&'a str>)> {
+        arrange(rows, Grouping::Priority, None, query)
+            .iter()
+            .map(|g| (rows[g.rows[0]].status.band(), g.rows.iter().map(|&i| rows[i].key.id.as_str()).collect()))
+            .collect()
     }
 
     #[test]
@@ -566,7 +661,7 @@ mod tests {
             row_for_test("idle-new", None, Status::Idle, 30),
         ];
         assert_eq!(
-            ids(&arrange(&rows, None)),
+            ids(&rows, None),
             vec![
                 (Band::Need, vec!["ask-old", "ask-new"]),
                 (Band::Working, vec!["work"]),
@@ -579,8 +674,8 @@ mod tests {
     fn find_matches_title_project_and_device_and_drops_empty_groups() {
         let rows =
             vec![row_for_test("api", None, Status::Working, 1), row_for_test("site", Some("studio"), Status::Idle, 1)];
-        assert_eq!(ids(&arrange(&rows, Some("STU"))), vec![(Band::Idle, vec!["site"])]);
-        assert!(arrange(&rows, Some("nothing")).is_empty());
+        assert_eq!(ids(&rows, Some("STU")), vec![(Band::Idle, vec!["site"])]);
+        assert!(ids(&rows, Some("nothing")).is_empty());
     }
 
     #[test]
@@ -603,7 +698,29 @@ mod tests {
         assert_eq!(headline(&[ask]).0, "One request needs you.");
         let calm = vec![row_for_test("api", None, Status::Working, 1)];
         assert_eq!(headline(&calm), ("Nothing needs you.".into(), "One session is working.".into()));
-        assert_eq!(headline(&[]).1, "Sessions appear here as soon as Claude Code starts.");
+        assert_eq!(headline(&[]).1, "Start a Claude Code or Codex conversation to see it here.");
+    }
+
+    #[test]
+    fn grouping_pins_attention_and_separates_paths_and_devices() {
+        let mut rows = vec![
+            row_for_test("wait", None, Status::Permission, 9),
+            row_for_test("lib", None, Status::Idle, 3),
+            row_for_test("lib", None, Status::Working, 5),
+            row_for_test("lib", Some("studio"), Status::Idle, 1),
+            row_for_test("lib", None, Status::Idle, 2),
+        ];
+        rows[0].key.origin = Origin::Codex;
+        rows[2].key.origin = Origin::Codex;
+        rows[4].path = "/code/indexer/lib".into();
+        let projects = arrange(&rows, Grouping::Project, None, None);
+        assert_eq!(projects.len(), 4);
+        assert_eq!(projects[0].rows, [0]);
+        assert!(projects.iter().any(|g| g.rows == [2, 1]));
+        let agents = arrange(&rows, Grouping::Agent, None, None);
+        assert_eq!(agents.iter().map(|g| g.title.as_str()).collect::<Vec<_>>(), ["Needs you", "Claude Code", "Codex"]);
+        let matches = arrange(&rows, Grouping::Priority, None, Some("Codex"));
+        assert_eq!(matches.into_iter().flat_map(|g| g.rows).collect::<Vec<_>>(), [0, 2]);
     }
 
     #[test]
@@ -660,7 +777,7 @@ mod tests {
         let lines = vec!["› fix it".to_string(), "› fix it".into(), format!("● {long}"), "▸ Bash ls".into()];
         assert_eq!(
             conversation_of_lines(&lines),
-            [Said::You("fix it".into()), Said::Claude(long.trim().into()), Said::Tool("Bash ls".into())]
+            [Said::You("fix it".into()), Said::Assistant(long.trim().into()), Said::Tool("Bash ls".into())]
         );
     }
 
@@ -671,7 +788,7 @@ mod tests {
             dir: "~/code/app".into(),
             prompt: "\nfix the flaky test\nthen push".into(),
         };
-        let key = RowKey { device: Some("pi".into()), id: "s1".into() };
+        let key = RowKey { origin: Origin::Claude, device: Some("pi".into()), id: "s1".into() };
         let r = start_row(key, &spec, Status::Starting, "Sent to pi".into(), 3);
         assert_eq!(
             (r.title.as_str(), r.project.as_str(), r.status.band()),

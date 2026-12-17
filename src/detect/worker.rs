@@ -1,7 +1,7 @@
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::Builder;
 use std::time::Duration;
@@ -9,6 +9,7 @@ use std::time::Duration;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::detect::claude::{discover_sessions_with, ScanCaches};
+use crate::detect::codex;
 use crate::detect::jsonl::LogEntry;
 use crate::detect::process::ProcessTable;
 use crate::state::session::DiscoverySnapshot;
@@ -18,10 +19,26 @@ use crate::{log_err, log_warn};
 /// What the worker sends the UI.
 pub(crate) enum Update {
     Sessions(Vec<DiscoverySnapshot>),
+    Codex(codex::Snapshot),
     /// The tail of the transcript the UI asked for.
     Transcript(PathBuf, Vec<LogEntry>),
     /// A notification click: `<device>/<session>` to land on.
     Land(String),
+    /// nerve's tmux pane has `mouse off`.
+    TmuxMouseOff,
+}
+
+/// First tmux mouse check after start, then the gap between checks.
+const MOUSE_FIRST: Duration = Duration::from_secs(15);
+const MOUSE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Whether the mouse check is due; if so, moves `next` on.
+fn mouse_check_due(now: std::time::Instant, next: &mut std::time::Instant) -> bool {
+    if now < *next {
+        return false;
+    }
+    *next = now + MOUSE_EVERY;
+    true
 }
 
 /// Everything queued since the last drain. Session snapshots coalesce to
@@ -29,8 +46,10 @@ pub(crate) enum Update {
 #[derive(Default)]
 pub(crate) struct Drained {
     pub(crate) sessions: Option<Vec<DiscoverySnapshot>>,
+    pub(crate) codex: Option<codex::Snapshot>,
     pub(crate) transcript: Option<(PathBuf, Vec<LogEntry>)>,
     pub(crate) land: Option<String>,
+    pub(crate) tmux_mouse_off: bool,
 }
 
 /// Lines of transcript the detail panel keeps.
@@ -43,12 +62,13 @@ pub(crate) struct DiscoveryWorker {
     rx: Receiver<Update>,
     /// The transcript the UI shows, if any.
     want: Arc<Mutex<Option<PathBuf>>>,
+    codex: Arc<Mutex<Option<String>>>,
     /// Sender for the wake-channel. Kept alive so the worker's
     /// `recv_timeout(refresh_interval)` keeps timing out instead of
     /// hitting `Disconnected` and exiting. The FS watcher clones this
     /// sender and pushes to it on every event under a sessions dir, and
     /// the UI when it wants another transcript.
-    wake: Sender<()>,
+    wake: SyncSender<()>,
     /// Held so the watcher's background thread stays alive for
     /// the worker's lifetime. `None` when the directory didn't
     /// exist at spawn time or the platform watcher couldn't
@@ -77,11 +97,14 @@ pub(crate) fn spawn(
     statusline_dir: PathBuf,
     land_file: PathBuf,
     shutdown: ShutdownFlag,
+    source: codex::Source,
 ) -> std::io::Result<DiscoveryWorker> {
-    let (tx, rx) = channel();
+    let (tx, rx) = sync_channel(4);
     let want: Arc<Mutex<Option<PathBuf>>> = Arc::default();
     let want_for_thread = want.clone();
-    let (wake_tx, wake_rx) = channel::<()>();
+    let codex: Arc<Mutex<Option<String>>> = Arc::default();
+    let codex_selection = codex.clone();
+    let (wake_tx, wake_rx) = sync_channel(1);
 
     // Best-effort FS watcher. If the directory doesn't exist yet
     // (first-time setup) or the platform watcher refuses to start, we
@@ -98,10 +121,12 @@ pub(crate) fn spawn(
         // channel.
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
             let mut table = ProcessTable::refreshed();
+            let mut monitor = codex::Monitor::new(source);
             let mut caches = ScanCaches::new(Some(statusline_dir));
             let mut dead_pids = std::collections::HashSet::new();
             // (path, len, mtime) of the transcript last sent.
             let mut sent: Option<(PathBuf, u64, Option<std::time::SystemTime>)> = None;
+            let mut next_mouse_check = std::env::var_os("TMUX").map(|_| std::time::Instant::now() + MOUSE_FIRST);
             loop {
                 if shutdown.requested() {
                     return;
@@ -132,6 +157,18 @@ pub(crate) fn spawn(
                 if tx.send(Update::Sessions(sessions)).is_err() {
                     // UI dropped the receiver — exit quietly.
                     return;
+                }
+                if next_mouse_check.as_mut().is_some_and(|next| mouse_check_due(scan_start, next))
+                    && crate::platform::tmux::mouse_off()
+                    && tx.send(Update::TmuxMouseOff).is_err()
+                {
+                    return;
+                }
+                let selected = codex_selection.lock().ok().and_then(|w| w.clone());
+                if let Some(snapshot) = monitor.update(&table, selected.as_deref()) {
+                    if tx.send(Update::Codex(snapshot)).is_err() {
+                        return;
+                    }
                 }
                 let wanted = want_for_thread.lock().ok().and_then(|w| w.clone());
                 if let Some(path) = wanted {
@@ -186,7 +223,7 @@ pub(crate) fn spawn(
         }
     })?;
 
-    Ok(DiscoveryWorker { rx, want, wake: wake_tx, _watcher: watcher, alive })
+    Ok(DiscoveryWorker { rx, want, codex, wake: wake_tx, _watcher: watcher, alive })
 }
 
 /// Extract a printable message from whatever a `panic!` payload turned
@@ -213,7 +250,7 @@ fn panic_payload_str(payload: &(dyn std::any::Any + Send)) -> &str {
 /// event to `wake`. Dirs that don't exist yet are skipped. Returns `None`
 /// if none could be watched — the worker then falls back to its
 /// timer-driven poll.
-fn install_fs_watcher(dirs: &[PathBuf], wake: Sender<()>) -> Option<RecommendedWatcher> {
+fn install_fs_watcher(dirs: &[PathBuf], wake: SyncSender<()>) -> Option<RecommendedWatcher> {
     let present: Vec<&PathBuf> = dirs.iter().filter(|d| d.exists()).collect();
     if present.is_empty() {
         return None;
@@ -224,7 +261,7 @@ fn install_fs_watcher(dirs: &[PathBuf], wake: Sender<()>) -> Option<RecommendedW
             // is interesting. Access-only events are ignored.
             let interesting = matches!(event.kind, EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(_));
             if interesting {
-                let _ = wake.send(());
+                let _ = wake.try_send(());
             }
         }
     }) {
@@ -250,9 +287,16 @@ impl DiscoveryWorker {
     /// through the registry directly.
     #[cfg(test)]
     pub(crate) fn idle() -> Self {
-        let (_tx, rx) = channel();
-        let (wake, _) = channel();
-        Self { rx, want: Arc::default(), wake, _watcher: None, alive: Arc::new(AtomicBool::new(true)) }
+        let (_tx, rx) = sync_channel(4);
+        let (wake, _) = sync_channel(4);
+        Self {
+            rx,
+            want: Arc::default(),
+            codex: Arc::default(),
+            wake,
+            _watcher: None,
+            alive: Arc::new(AtomicBool::new(true)),
+        }
     }
 
     /// Everything queued since the last call, without blocking.
@@ -261,8 +305,10 @@ impl DiscoveryWorker {
         while let Ok(u) = self.rx.try_recv() {
             match u {
                 Update::Sessions(s) => out.sessions = Some(s),
+                Update::Codex(s) => out.codex = Some(s),
                 Update::Transcript(p, e) => out.transcript = Some((p, e)),
                 Update::Land(l) => out.land = Some(l),
+                Update::TmuxMouseOff => out.tmux_mouse_off = true,
             }
         }
         out
@@ -282,11 +328,20 @@ impl DiscoveryWorker {
         None
     }
 
+    pub(crate) fn want_codex(&self, key: Option<&str>) {
+        if let Ok(mut want) = self.codex.lock() {
+            if want.as_deref() != key {
+                *want = key.map(str::to_owned);
+                let _ = self.wake.try_send(());
+            }
+        }
+    }
+
     /// Follow this transcript (or none) from the next scan on.
     pub(crate) fn want_transcript(&self, path: Option<PathBuf>) {
         let changed = self.want.lock().map(|mut w| std::mem::replace(&mut *w, path.clone()) != path).unwrap_or(false);
         if changed {
-            let _ = self.wake.send(());
+            let _ = self.wake.try_send(());
         }
     }
 
@@ -302,3 +357,18 @@ impl DiscoveryWorker {
 // `tx.send` to fail, which it interprets as "exit". We don't `join`
 // the thread because the worker may still be inside a discovery scan;
 // the OS will reap it when the process exits.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_check_waits_then_repeats_every_six_hours() {
+        let start = std::time::Instant::now();
+        let mut next = start + MOUSE_FIRST;
+        assert!(!mouse_check_due(start, &mut next));
+        assert!(mouse_check_due(start + MOUSE_FIRST, &mut next));
+        assert!(!mouse_check_due(start + MOUSE_FIRST + Duration::from_secs(60), &mut next));
+        assert!(mouse_check_due(start + MOUSE_FIRST + MOUSE_EVERY, &mut next));
+    }
+}

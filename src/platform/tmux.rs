@@ -71,6 +71,22 @@ pub(super) fn own_pane() -> Option<String> {
     std::env::var("TMUX_PANE").ok().filter(|p| crate::util::is_safe(p))
 }
 
+/// True only when nerve runs inside tmux and its pane's effective `mouse`
+/// option reads exactly `off`. Read-only; any failure is `false`.
+pub(crate) fn mouse_off() -> bool {
+    let Some(pane) = own_pane() else { return false };
+    Command::new("tmux")
+        .args(["show-options", "-Av", "-t", &pane, "mouse"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success() && is_off(&o.stdout))
+}
+
+fn is_off(stdout: &[u8]) -> bool {
+    stdout.trim_ascii() == b"off"
+}
+
 pub(super) fn focus_pane(pane_id: &str) -> anyhow::Result<()> {
     let status = Command::new("tmux").args(["select-pane", "-t", pane_id]).status()?;
     if !status.success() {
@@ -87,4 +103,15 @@ pub(super) fn open_split(argv: &[&str]) -> anyhow::Result<()> {
         anyhow::bail!("tmux split-window failed");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_off_counts() {
+        assert!(super::is_off(b"off\n"));
+        for s in [&b"on\n"[..], b"", b"offx", b"of"] {
+            assert!(!super::is_off(s));
+        }
+    }
 }

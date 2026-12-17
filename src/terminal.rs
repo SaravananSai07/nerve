@@ -12,12 +12,13 @@ use crossterm::style::Print;
 use ratatui::DefaultTerminal;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 
-/// Clicks and the wheel (1000) in SGR form (1006), but not pointer
-/// motion (crossterm's `EnableMouseCapture` asks for that too, and every
-/// move would wake the loop). Text selection still works with Shift held
+/// Clicks, the wheel and motion while a button is held (1002, for drag
+/// selection) in SGR form (1006), but not bare pointer motion (crossterm's
+/// `EnableMouseCapture` asks for that too, and every hover would wake the
+/// loop). The terminal's own selection still works with Shift held
 /// (Option in some terminals).
-const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1006h";
-const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1000l";
+const MOUSE_ON: &str = "\x1b[?1002h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l";
 
 /// Set true as soon as the terminal is in an altered state (alt-screen / raw
 /// mode / focus reporting). `restore` checks-and-clears this flag so that
@@ -175,6 +176,13 @@ mod tests {
         // Double restore is idempotent — the second call exits early.
         restore();
         assert!(!GUARD_ACTIVE.load(Ordering::SeqCst));
+    }
+
+    // Button-motion only: never any-motion (1003), which wakes on hover.
+    #[test]
+    fn mouse_reports_drags_but_not_hover() {
+        assert!(MOUSE_ON.contains("?1002h") && MOUSE_OFF.contains("?1002l"));
+        assert!(!MOUSE_ON.contains("1003") && !MOUSE_ON.contains("1000"));
     }
 
     #[test]

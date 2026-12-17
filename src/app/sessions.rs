@@ -12,7 +12,7 @@ use crate::platform::SessionTarget;
 use crate::state::session::{SessionKind, SessionState};
 use crate::tui::dialog::Dialog;
 use crate::tui::editor::{Edit, Editor};
-use crate::tui::model::{Band, RowKey, Status};
+use crate::tui::model::{Band, Origin, RowKey, Status};
 
 /// Lines one wheel notch scrolls the transcript.
 pub(super) const WHEEL: usize = 3;
@@ -59,7 +59,28 @@ impl App {
                 _ => {}
             }
         }
+        if self.cur_row().is_some_and(|r| r.key.origin != Origin::Claude)
+            && matches!(code, KeyCode::Char('1'..='9' | 'i' | 'n' | 'p' | 't' | 'x' | 'r' | 'P' | 'H'))
+        {
+            return self.say("Read-only here. Continue in the original session.");
+        }
         match code {
+            KeyCode::Char('g') => {
+                self.prefs.grouping = self.prefs.grouping.next();
+                self.prefs.save(&self.paths);
+            }
+            KeyCode::Char('f') => {
+                self.ui.filter = match self.ui.filter {
+                    None => Some(Origin::Claude),
+                    Some(Origin::Claude) => Some(Origin::Codex),
+                    _ => None,
+                };
+            }
+            KeyCode::Char('!') => {
+                self.ui.filter = None;
+                self.ui.find = None;
+            }
+            KeyCode::Char('e') if self.ui.open => self.ui.expanded = !self.ui.expanded,
             KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
             KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right if self.ui.cur.is_some() => self.ui.open = true,
@@ -72,8 +93,8 @@ impl App {
                 if self.ui.screen.take().is_none() {
                     if self.ui.open {
                         self.ui.open = false;
-                    } else {
-                        self.ui.find = None;
+                    } else if self.ui.find.take().is_none() {
+                        self.ui.filter = None;
                     }
                 }
             }
@@ -92,8 +113,41 @@ impl App {
             KeyCode::Char('P') => self.ask_capture(),
             KeyCode::Char('H') => self.start_handoff(),
             KeyCode::Char('s') => self.start_session_dialog(),
+            KeyCode::Char('c') => self.copy_title(),
             _ => {}
         }
+    }
+
+    /// The whole title of the session under the cursor, however much of
+    /// it the list shows. A request is not a session: nothing to copy.
+    fn copyable_title(&self) -> Option<String> {
+        self.cur_row()
+            .filter(|r| r.key.origin != Origin::Request && r.status != Status::Request)
+            .map(|r| r.title.replace(char::is_control, " "))
+            .filter(|t| !t.trim().is_empty())
+    }
+
+    fn copy_title(&mut self) {
+        match self.copyable_title() {
+            Some(title) => self.copy_text(title, "Title"),
+            None if self.cur_row().is_some() => self.say("No title to copy."),
+            None => {}
+        }
+    }
+
+    /// Put text on the clipboard off the UI thread (it spawns a helper).
+    /// The message names only `what` ("Title", "Selection"), never the text.
+    pub(super) fn copy_text(&mut self, text: String, what: &'static str) {
+        if text.trim().is_empty() {
+            return self.say(format!("No {} to copy.", what.to_lowercase()));
+        }
+        self.run_action("Copying…".into(), move || {
+            if crate::platform::copy_to_clipboard(&text) {
+                format!("{what} copied.")
+            } else {
+                format!("Couldn't copy the {}.", what.to_lowercase())
+            }
+        });
     }
 
     fn move_cursor(&mut self, by: isize) {
@@ -103,8 +157,12 @@ impl App {
         }
         let i = self.ui.cur.as_ref().and_then(|k| order.iter().position(|o| o == k)).unwrap_or(0);
         let next = (i as isize + by).clamp(0, order.len() as isize - 1) as usize;
-        if self.ui.cur.as_ref() != Some(&order[next]) {
-            self.ui.cur = Some(order[next].clone());
+        self.select_row(order[next].clone());
+    }
+
+    pub(super) fn select_row(&mut self, key: RowKey) {
+        if self.ui.cur.as_ref() != Some(&key) {
+            self.ui.cur = Some(key);
             self.ui.screen = None;
         }
     }
@@ -286,6 +344,9 @@ impl App {
     }
 
     pub(super) fn stop(&mut self, key: &RowKey) {
+        if key.origin != Origin::Claude {
+            return;
+        }
         let Some(name) = self.row(key).map(|r| label(&r.project, key)) else { return };
         if key.device.is_some() {
             self.stop_remote(key);
@@ -350,6 +411,9 @@ impl App {
     }
 
     pub(super) fn capture(&mut self, key: &RowKey) {
+        if key.origin != Origin::Claude {
+            return;
+        }
         let Some(s) = self.registry.get(&key.id) else { return };
         match self.bridge.capture_screen(&SessionTarget::from(s)) {
             // Captured text crosses into this terminal: strip anything that
@@ -371,6 +435,9 @@ impl App {
             return vec![h("↵", if working { "Queue" } else { "Send" }), h("⌥↵", "New line"), h("Esc", "Cancel")];
         }
         let Some(row) = self.cur_row() else {
+            if self.ui.filter.is_some() || self.ui.find.is_some() {
+                return vec![h("!", "Show all"), h("f", "Agent"), h("/", "Find"), h("?", "Keys")];
+            }
             let mut v = if self.claude_installed { vec![h("/", "Find")] } else { Vec::new() };
             if self.can_compose() {
                 v.push(h("s", "Start a session"));
@@ -389,6 +456,15 @@ impl App {
         }
         if row.status == Status::Request {
             return vec![h("y", "Allow"), h("↵", "Review"), h("n", "Refuse"), h("/", "Find"), h("?", "Keys")];
+        }
+        if row.key.origin == Origin::Codex {
+            let panel = if self.ui.open { h("Esc", "Back") } else { h("↵", "Open") };
+            let mut v = vec![panel, h("f", "Agent"), h("/", "Find")];
+            if self.ui.open {
+                v.push(h("e", "Tools"));
+            }
+            v.extend([h("c", "Copy title"), h("?", "Keys")]);
+            return v;
         }
         let mut v = Vec::new();
         if let Some(ask) = row.ask.as_ref().filter(|_| row.status.band() == Band::Need) {
@@ -410,6 +486,7 @@ impl App {
         if self.ui.open && row.status == Status::Working {
             v.push(h("x", "Stop"));
         }
+        v.push(h("c", "Copy title"));
         v.push(if self.ui.open || self.ui.screen.is_some() {
             h("Esc", "Back")
         } else if self.ui.find.is_some() {
@@ -417,7 +494,31 @@ impl App {
         } else {
             h("/", "Find")
         });
-        v.extend([h("Tab", "Next page"), h("?", "Keys")]);
+        v.extend([h("f", "Agent"), h("Tab", "Next page"), h("?", "Keys")]);
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::Bridge;
+    use crate::state::session::DiscoverySnapshot;
+
+    // Never touches the clipboard: only the title chosen, and an empty one.
+    #[test]
+    fn c_copies_the_whole_title_and_never_an_empty_one() {
+        let mut s = DiscoverySnapshot::for_test("s1", SessionState::Idle);
+        s.kind = SessionKind::Terminal;
+        let mut app = App::for_test(Bridge::NoOp, vec![s]);
+        let long = "a title far longer than any list column could ever show in full".to_string();
+        app.rows[0].title = long.clone();
+        assert_eq!(app.copyable_title(), Some(long));
+        app.rows[0].title = "  ".into();
+        assert_eq!(app.copyable_title(), None);
+        app.sessions_key(KeyCode::Char('c'));
+        assert_eq!(app.toast_text(), "No title to copy.");
+        app.copy_text(String::new(), "Selection");
+        assert_eq!(app.toast_text(), "No selection to copy.");
     }
 }

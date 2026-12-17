@@ -139,9 +139,31 @@ fn parse_search(out: &str) -> Option<String> {
     rest.split('"').next().filter(|v| !v.is_empty()).map(String::from)
 }
 
+fn local_sessions(paths: &Paths) -> (Vec<state::session::DiscoverySnapshot>, Option<Vec<detect::codex::Thread>>) {
+    let table = detect::process::ProcessTable::refreshed();
+    let mut caches = detect::claude::ScanCaches::new(Some(paths.statusline_dir()));
+    let sessions = detect::claude::discover_sessions_with(&table, &mut caches).sessions;
+    let source = detect::codex::Source::from_config(&config::Config::load(paths).codex);
+    (sessions, source.list(&table))
+}
+
 fn dump(paths: &Paths) {
-    let sessions = detect::claude::discover_sessions(Some(paths.statusline_dir()));
-    match serde_json::to_string_pretty(&sessions) {
+    let (sessions, threads) = local_sessions(paths);
+    // Keep the original Claude-only shape unless Codex is present or explicitly pinned.
+    #[derive(serde::Serialize)]
+    #[serde(tag = "agent", rename_all = "lowercase")]
+    enum Entry<'a> {
+        Claude(&'a state::session::DiscoverySnapshot),
+        Codex(&'a detect::codex::Thread),
+    }
+    let result = match threads {
+        None => serde_json::to_string_pretty(&sessions),
+        Some(threads) => {
+            let rows: Vec<_> = sessions.iter().map(Entry::Claude).chain(threads.iter().map(Entry::Codex)).collect();
+            serde_json::to_string_pretty(&rows)
+        }
+    };
+    match result {
         Ok(rendered) => println!("{rendered}"),
         Err(e) => {
             // Scripts pipe `--dump | jq`: keep stdout valid JSON, say why
@@ -154,8 +176,8 @@ fn dump(paths: &Paths) {
 }
 
 fn list(paths: &Paths) {
-    let sessions = detect::claude::discover_sessions(Some(paths.statusline_dir()));
-    if sessions.is_empty() {
+    let (sessions, threads) = local_sessions(paths);
+    if sessions.is_empty() && threads.as_ref().is_none_or(Vec::is_empty) {
         println!("No active sessions found.");
     }
     // The CLI has no registry, so how long a session has been in its
@@ -179,13 +201,23 @@ fn list(paths: &Paths) {
         };
         let location = s.kind.location(s.tty.as_ref());
         println!(
-            "{} | {} | {} | {}{}",
+            "{} | {} | {} | {}{}{}",
             s.name,
             state,
             location,
             s.branch.as_ref().map(Sanitised::as_str).unwrap_or("—"),
             token_info,
+            if threads.is_some() { " | Claude" } else { "" },
         );
+    }
+    for t in threads.into_iter().flatten() {
+        let row = tui::model::codex_row(&t, true, util::now_secs());
+        // The dashboard shows Idle with why; one text line says it outright.
+        let status = match t.activity {
+            detect::codex::Activity::Interrupted => "Interrupted",
+            _ => row.status.word(),
+        };
+        println!("{} | {} | {} | {} | Codex", row.title, status, row.path, row.branch.as_deref().unwrap_or("—"));
     }
 }
 

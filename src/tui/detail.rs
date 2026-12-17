@@ -8,7 +8,7 @@ use ratatui::style::Modifier;
 
 use std::cell::Cell;
 
-use super::model::{short_age, Band, Row, Said, Status};
+use super::model::{short_age, Band, Origin, Row, Said, Status};
 use super::paint::{paint, para, wrap, Ink, Ln, SPIN, STARTING};
 use super::sessions::{marks, START_FAILED};
 use super::DetailView;
@@ -19,7 +19,8 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, r: &Row, d: &DetailView, spin
     let mut top: Vec<Ln> = para(&r.title, x, tw, ink.bold);
 
     let mut meta = Ln::new();
-    let mut mx = meta.put(x, r.project.as_str(), ink.dim);
+    let mut mx = meta.put(x, r.key.origin.label(), ink.dim);
+    mx = meta.fit(mx + 2, &r.project, 16, ink.dim);
     let m = marks(r);
     if !m.is_empty() {
         mx = meta.put(mx + 1, m, ink.dim);
@@ -31,11 +32,15 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, r: &Row, d: &DetailView, spin
     mx = meta.put(mx + 2, place, ink.dim);
     let status = match r.status {
         Status::Offline | Status::Gone => r.status.word().to_string(),
+        Status::Idle if r.key.origin == Origin::Codex && r.why.is_some() => "Interrupted".into(),
         s => format!("{}, {}", s.word(), short_age(r.since)),
     };
     let status_x =
         meta.rput(area.width - 2, status, if r.status.band() == Band::Need { ink.attention } else { ink.dim });
-    let mut where_ = r.path.clone();
+    let mut where_ = match &r.model {
+        Some(model) => format!("{model}  {}", r.path),
+        None => r.path.clone(),
+    };
     if let Some(b) = &r.branch {
         where_.push_str(&format!("  {b}"));
     }
@@ -54,7 +59,8 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, r: &Row, d: &DetailView, spin
         top.push(Ln::new());
     }
 
-    let body: Vec<Ln> = match d.screen {
+    let dynamic;
+    let body = match d.screen {
         Some(lines) => {
             let mut b = vec![
                 Ln::text(x, "Its screen, captured just now. Esc goes back to the transcript.", ink.dim),
@@ -65,30 +71,38 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, r: &Row, d: &DetailView, spin
                 ln.fit(x, l, tw, ink.text);
                 ln
             }));
-            b
+            dynamic = b;
+            &dynamic[..]
         }
-        // A session elsewhere shows its short tail until the whole
-        // transcript comes; a start, its prompt.
-        None => match d.transcript.or((!r.is_local() || !r.tail.is_empty()).then_some(r.tail.as_slice())) {
-            Some(said) => {
-                let mut b = transcript(said, ink, x, tw);
-                if r.status == Status::Starting {
-                    let mut l = Ln::text(x, STARTING[spin / 2 % STARTING.len()], ink.dim);
-                    l.fit(x + 2, r.why.as_deref().unwrap_or("Starting"), tw.saturating_sub(2), ink.dim);
-                    b.extend([Ln::new(), l]);
-                }
-                b
-            }
+        None if r.status == Status::Starting => {
+            let mut l = Ln::text(x, STARTING[spin / 2 % STARTING.len()], ink.dim);
+            l.fit(x + 2, r.why.as_deref().unwrap_or("Starting"), tw.saturating_sub(2), ink.dim);
+            let mut lines = d.transcript.unwrap_or_default().to_vec();
+            lines.extend([Ln::new(), l]);
+            dynamic = lines;
+            &dynamic
+        }
+        None => match d.transcript {
+            Some(lines) => lines,
             None => {
                 let mut l = Ln::text(x, SPIN[spin % SPIN.len()], ink.accent);
                 l.put(x + 2, "Reading the transcript", ink.dim);
-                vec![l]
+                dynamic = vec![l];
+                &dynamic
             }
         },
     };
 
     let mut composer = vec![Ln::text(x, "─".repeat(usize::from(tw)), ink.dim)];
     match d.compose {
+        _ if r.key.origin == Origin::Codex => {
+            let text = if r.status == Status::Offline {
+                "Disconnected · Last known conversation"
+            } else {
+                "Read-only · Continue in Codex"
+            };
+            composer.push(Ln::text(x, text, ink.dim));
+        }
         // Grows with the prompt up to a third of the panel, then scrolls.
         Some(editor) => composer.extend(editor.lines(x, tw, 1, (usize::from(area.height) / 3).max(3), ink)),
         None => {
@@ -120,12 +134,11 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, r: &Row, d: &DetailView, spin
 /// The `room` lines of `body` that end `scroll` lines above its newest,
 /// with a note where more lies above or below. Clamps `scroll`, so
 /// scrolling back down never has slack to take up first.
-fn scrolled(mut body: Vec<Ln>, room: usize, scroll: &Cell<usize>, ink: &Ink, x: u16) -> Vec<Ln> {
+fn scrolled(body: &[Ln], room: usize, scroll: &Cell<usize>, ink: &Ink, x: u16) -> Vec<Ln> {
     let n = body.len();
     if n <= room || room < 3 {
         scroll.set(0);
-        body.drain(..n.saturating_sub(room));
-        return body;
+        return body[n.saturating_sub(room)..].to_vec();
     }
     let s = scroll.get().min(n - room + 1);
     scroll.set(s);
@@ -136,7 +149,7 @@ fn scrolled(mut body: Vec<Ln>, room: usize, scroll: &Cell<usize>, ink: &Ink, x: 
         start += 1;
         out.push(Ln::text(x, "↑ Earlier messages", ink.dim));
     }
-    out.extend(body.drain(start..end));
+    out.extend_from_slice(&body[start..end]);
     if s > 0 {
         out.push(Ln::text(x, "↓ Newer messages. End jumps back.", ink.dim));
     }
@@ -161,6 +174,9 @@ fn ask_card(r: &Row, d: &DetailView, ink: &Ink, x: u16, tw: u16) -> Vec<Ln> {
     out.extend(wrap(&question, inner).into_iter().map(|t| bar(Ln::text(x + 2, t, ink.text))));
     if let Some(cmd) = r.ask.as_ref().and_then(|a| a.command.as_ref()) {
         out.extend(wrap(&format!("$ {cmd}"), inner).into_iter().map(|t| bar(Ln::text(x + 2, t, ink.dim))));
+    }
+    if r.key.origin == Origin::Codex {
+        return out;
     }
     out.push(bar(Ln::new()));
     match (&r.ask, d.sending) {
@@ -196,9 +212,11 @@ fn ask_card(r: &Row, d: &DetailView, ink: &Ink, x: u16, tw: u16) -> Vec<Ln> {
 /// Runs of tool calls longer than this fold their start into one line.
 const TOOL_RUN: usize = 4;
 
-/// The conversation: › what you typed, ● what Claude said, ▸ its tool
+/// The conversation: › what you typed, ● the reply, · progress, ▸ tool
 /// calls, with a blank line wherever the speaker changes.
-fn transcript(said: &[Said], ink: &Ink, x: u16, tw: u16) -> Vec<Ln> {
+pub(crate) fn transcript(said: &[Said], ink: &Ink, width: u16, expanded: bool) -> Vec<Ln> {
+    let x = 2;
+    let tw = width.saturating_sub(4);
     if said.is_empty() {
         return vec![Ln::text(x, "No transcript yet.", ink.dim)];
     }
@@ -218,10 +236,21 @@ fn transcript(said: &[Said], ink: &Ink, x: u16, tw: u16) -> Vec<Ln> {
                 out.extend(body);
                 i += 1;
             }
-            Said::Claude(t) => {
-                let mut body = super::markdown::render(t, x + 2, cols, ink.text, ink);
+            Said::Failure(t) => {
+                let mut l = Ln::new();
+                l.fit(x, &format!("▲ {t}"), tw, ink.attention);
+                out.push(l);
+                i += 1;
+            }
+            Said::Assistant(t) | Said::Progress(t) => {
+                let (mark, style, bullet) = if matches!(said[i], Said::Progress(_)) {
+                    ("·", ink.dim, ink.dim)
+                } else {
+                    ("●", ink.text, ink.accent)
+                };
+                let mut body = super::markdown::render(t, x + 2, cols, style, ink);
                 if let Some(first) = body.first_mut() {
-                    first.put(x, "●", ink.accent);
+                    first.put(x, mark, bullet);
                 }
                 out.extend(body);
                 i += 1;
@@ -232,7 +261,7 @@ fn transcript(said: &[Said], ink: &Ink, x: u16, tw: u16) -> Vec<Ln> {
                     .map_while(|s| if let Said::Tool(t) = s { Some(t.as_str()) } else { None })
                     .collect();
                 i += run.len();
-                let shown = if run.len() > TOOL_RUN { TOOL_RUN - 1 } else { run.len() };
+                let shown = if !expanded && run.len() > TOOL_RUN { TOOL_RUN - 1 } else { run.len() };
                 let (folded, kept) = run.split_at(run.len() - shown);
                 if !folded.is_empty() {
                     let mut l = Ln::new();
@@ -242,6 +271,13 @@ fn transcript(said: &[Said], ink: &Ink, x: u16, tw: u16) -> Vec<Ln> {
                 out.extend(kept.iter().map(|t| tool(t, ink, x + 2, cols)));
             }
         }
+    }
+    // Bound the retained layout even for text with thousands of short lines.
+    const MAX_LINES: usize = 2048;
+    if out.len() > MAX_LINES {
+        out.drain(..out.len() - MAX_LINES);
+        out[0] = Ln::text(x, "Earlier lines omitted", ink.dim);
+        out.shrink_to_fit();
     }
     out
 }
@@ -285,8 +321,9 @@ mod tests {
         let area = Rect::new(0, 0, 70, 16);
         let mut buf = Buffer::empty(area);
         let scroll = Cell::new(0);
+        let lines = transcript(&r.tail, &Ink::new(theme), area.width, false);
         let d = DetailView {
-            transcript: None,
+            transcript: Some(&lines),
             scroll: &scroll,
             screen: None,
             compose: None,
@@ -308,7 +345,7 @@ mod tests {
             dir: "~/code/app".into(),
             prompt: "fix the flaky test".into(),
         };
-        let key = RowKey { device: Some("pi".into()), id: "s1".into() };
+        let key = RowKey { origin: crate::tui::model::Origin::Claude, device: Some("pi".into()), id: "s1".into() };
         let s =
             panel(&start_row(key.clone(), &spec, Status::Starting, "Sent to pi, waiting for it to answer.".into(), 3));
         assert!(
@@ -328,7 +365,7 @@ mod tests {
         let body = || (0..20).map(|i| Ln::text(0, i.to_string(), ink.text)).collect::<Vec<_>>();
         let shown = |s: usize| {
             let scroll = Cell::new(s);
-            let lines: Vec<String> = scrolled(body(), 6, &scroll, &ink, 0).iter().map(Ln::plain).collect();
+            let lines: Vec<String> = scrolled(&body(), 6, &scroll, &ink, 0).iter().map(Ln::plain).collect();
             (lines, scroll.get())
         };
         assert_eq!(

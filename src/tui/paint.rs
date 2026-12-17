@@ -11,7 +11,7 @@ use unicode_width::UnicodeWidthStr;
 use super::model::RowKey;
 use crate::util::text::truncate_width;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Ln {
     parts: Vec<(u16, String, Style)>,
     pub(crate) bg: Option<Color>,
@@ -173,7 +173,8 @@ mod tests {
     use super::*;
 
     fn keyed(id: &str, cursor: bool) -> Ln {
-        let mut l = Ln::new().with_key(&RowKey { device: None, id: id.into() });
+        let mut l =
+            Ln::new().with_key(&RowKey { origin: crate::tui::model::Origin::Claude, device: None, id: id.into() });
         l.cursor = cursor;
         l
     }

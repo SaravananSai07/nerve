@@ -16,7 +16,7 @@ pub(crate) mod settings;
 pub(crate) mod sync;
 pub(crate) mod theme;
 
-use model::{Band, Row, RowKey, Said};
+use model::{Band, Group, Origin, Row, RowKey};
 use paint::{paint, Ink, Ln};
 use theme::Theme;
 
@@ -56,7 +56,7 @@ pub(crate) struct DetailView<'a> {
     /// None while a local transcript is still being read, and for a
     /// session elsewhere until its device sends the transcript (its row's
     /// short tail shows meanwhile).
-    pub(crate) transcript: Option<&'a [Said]>,
+    pub(crate) transcript: Option<&'a [Ln]>,
     /// Lines scrolled up from the newest; the panel clamps it to what
     /// there is.
     pub(crate) scroll: &'a std::cell::Cell<usize>,
@@ -84,7 +84,10 @@ pub(crate) struct View<'a> {
     /// Devices online besides this one; None before sync is set up.
     pub(crate) others_online: Option<usize>,
     pub(crate) rows: &'a [Row],
-    pub(crate) bands: &'a [(Band, Vec<&'a Row>)],
+    pub(crate) groups: &'a [Group],
+    pub(crate) grouping: crate::config::Grouping,
+    pub(crate) filter: Option<Origin>,
+    pub(crate) codex_online: Option<bool>,
     pub(crate) cur: Option<&'a RowKey>,
     pub(crate) open: bool,
     pub(crate) find: Option<&'a str>,
@@ -96,30 +99,52 @@ pub(crate) struct View<'a> {
     pub(crate) body: Body<'a>,
     pub(crate) footer: Footer,
     pub(crate) dialog: Option<&'a dialog::Dialog>,
+    /// A brief dim reminder, right aligned on the empty line above the footer.
+    pub(crate) notice: Option<&'a str>,
 }
 
-pub(crate) fn draw(frame: &mut Frame, v: &View) {
+/// Paints the frame. Returns the session key of each Sessions list line
+/// on screen, the first at terminal row 2 (for `sessions::hit`); empty on
+/// other pages, under a dialog, or when no list shows.
+pub(crate) fn draw(frame: &mut Frame, v: &View) -> Vec<Option<RowKey>> {
     let area = frame.area();
     if area.height < 4 || area.width < 20 {
-        return;
+        return Vec::new();
     }
     let ink = Ink::new(v.theme);
     let buf = frame.buffer_mut();
-    paint(buf, Rect { height: 1, ..area }, &[top_bar(v, &ink, area.width)]);
+    paint(buf, Rect { height: 2, ..area }, &header(v, &ink, area.width));
     let body = Rect { x: area.x, y: area.y + 2, width: area.width, height: area.height - 4 };
-    match &v.body {
+    let keys = match &v.body {
         Body::Sessions => sessions::render(buf, body, v, &ink),
-        Body::Sync(p) => sync::render(buf, body, p, &ink, v.theme),
-        Body::Settings(s) => settings::render(buf, body, s, &ink, v.theme),
+        Body::Sync(p) => {
+            sync::render(buf, body, p, &ink, v.theme);
+            Vec::new()
+        }
+        Body::Settings(s) => {
+            settings::render(buf, body, s, &ink, v.theme);
+            Vec::new()
+        }
+    };
+    // The last two rows never belong to the page. Keep the shortcuts
+    // anchored below a dedicated (normally empty) status/notice line.
+    let mut notice = Ln::new();
+    if let Some(text) = v.notice.filter(|t| v.dialog.is_none() && paint::width(t) + 2 <= area.width) {
+        notice.rput(area.width - 1, text, ink.dim);
     }
-    let foot = Rect { y: area.y + area.height - 1, height: 1, ..area };
-    paint(buf, foot, &[footer(&v.footer, &ink, area.width)]);
+    let foot = Rect { y: body.bottom(), height: 2, ..area };
+    paint(buf, foot, &[notice, footer(&v.footer, &ink, area.width)]);
     if let Some(d) = v.dialog {
         dialog::render(buf, area, d, &ink);
+        return Vec::new();
     }
+    if v.page != Page::Sessions {
+        return Vec::new();
+    }
+    keys
 }
 
-fn top_bar(v: &View, ink: &Ink, w: u16) -> Ln {
+fn header(v: &View, ink: &Ink, w: u16) -> [Ln; 2] {
     let mut l = Ln::new();
     l.put(1, "nerve", ink.bold);
     let mut x = 10;
@@ -128,20 +153,37 @@ fn top_bar(v: &View, ink: &Ink, w: u16) -> Ln {
         x = l.put(x, p.title(), style) + 3;
     }
     let mut right = w - 1;
-    if let Some(n) = v.others_online {
+    if let Some(n) = v.others_online.filter(|_| w >= 100 || v.page != Page::Sessions) {
         let others = match n {
             0 => "No other devices online".to_string(),
             1 => "1 other online".to_string(),
             n => format!("{n} others online"),
         };
-        right = l.rput(right, others, ink.dim) - 2;
+        right = l.rput(right, others, ink.dim).saturating_sub(2);
     }
-    right = l.rput(right, v.me, ink.text);
+    if right > x + paint::width(v.me) || v.page != Page::Sessions {
+        right = l.rput(right, v.me, ink.text);
+    }
     let need = v.rows.iter().filter(|r| r.status.band() == Band::Need).count();
-    if v.page != Page::Sessions && need > 0 {
+    let mut sub = Ln::new();
+    if v.page == Page::Sessions {
+        let view = v.grouping.label();
+        let label = if w < 40 { format!("View: {view} [g]") } else { format!("Active view: {view} · g to switch") };
+        let end = sub.put(if w < 40 { 1 } else { 3 }, label, ink.dim);
+        let visible = v.groups.iter().flat_map(|g| &g.rows).filter(|&&i| v.rows[i].status.band() == Band::Need).count();
+        let hidden = need - visible;
+        let room = w.saturating_sub(end + 4);
+        if hidden > 0 {
+            sub.fit(end + 3, &format!("{hidden} need attention · ! All"), room, ink.attention);
+        } else if v.codex_online == Some(false) {
+            sub.fit(end + 3, "Codex offline", room, ink.dim);
+        } else if let Some(f) = v.filter {
+            sub.fit(end + 3, &format!("Filter: {}", f.label()), room, ink.dim);
+        }
+    } else if need > 0 {
         l.rput(right.saturating_sub(4), format!("● {need} need you"), ink.attention);
     }
-    l
+    [l, sub]
 }
 
 /// `key Label` pairs, keys in the text colour and labels dim.

@@ -211,6 +211,9 @@ impl App {
     /// Hand `body` to the session's own device: this one's agent for a
     /// local session (private ones included), a peer's for the rest.
     fn send(&mut self, key: &RowKey, body: Body) -> bool {
+        if key.origin != crate::tui::model::Origin::Claude {
+            return false;
+        }
         let Some(h) = &self.sync else {
             self.say(CONNECT_FIRST);
             return false;
@@ -443,7 +446,11 @@ impl App {
         let Some(h) = &self.sync else { return };
         spec.session = crate::sync::protocol::new_session_id();
         let request = h.request(Request::To { device: device.clone(), body: Body::Start(spec.clone()) });
-        let key = RowKey { device: (device != self.me).then(|| device.clone()), id: spec.session.clone() };
+        let key = RowKey {
+            origin: crate::tui::model::Origin::Claude,
+            device: (device != self.me).then(|| device.clone()),
+            id: spec.session.clone(),
+        };
         self.ui.starting.push(Starting { request, device, spec, at: now_secs(), phase: Phase::Sent });
         self.ui.cur = Some(key);
     }
@@ -511,7 +518,11 @@ impl App {
                     Phase::Failed(e) => (Status::NotStarted, e.clone(), s.at),
                 };
                 model::start_row(
-                    RowKey { device: (s.device != self.me).then(|| s.device.clone()), id: s.spec.session.clone() },
+                    RowKey {
+                        origin: crate::tui::model::Origin::Claude,
+                        device: (s.device != self.me).then(|| s.device.clone()),
+                        id: s.spec.session.clone(),
+                    },
                     &s.spec,
                     status,
                     why,
@@ -697,7 +708,7 @@ impl App {
             .find(|a| a.at >= since && matches!(a.what, Asked::Join { .. }))
             .map(|a| a.id.clone());
         if let Some(id) = join {
-            self.review(RowKey { device: None, id });
+            self.review(RowKey { origin: crate::tui::model::Origin::Request, device: None, id });
         }
     }
 

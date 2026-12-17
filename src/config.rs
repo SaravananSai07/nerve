@@ -16,6 +16,8 @@ pub(crate) struct Config {
     #[serde(default)]
     pub(crate) general: GeneralConfig,
     #[serde(default)]
+    pub(crate) codex: CodexConfig,
+    #[serde(default)]
     pub(crate) appearance: AppearanceConfig,
     #[serde(default)]
     pub(crate) notifications: NotificationConfig,
@@ -25,6 +27,20 @@ pub(crate) struct Config {
     pub(crate) session_names: HashMap<String, String>,
     #[serde(skip)]
     pub(crate) load_error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+pub(crate) struct CodexConfig {
+    pub(crate) enabled: bool,
+    /// Pin a specific server instead of automatic local discovery.
+    pub(crate) socket: Option<String>,
+}
+
+impl Default for CodexConfig {
+    fn default() -> Self {
+        Self { enabled: true, socket: None }
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -96,10 +112,38 @@ impl Config {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Grouping {
+    #[default]
+    Priority,
+    Agent,
+    Project,
+}
+
+impl Grouping {
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::Priority => Self::Agent,
+            Self::Agent => Self::Project,
+            Self::Project => Self::Priority,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Priority => "Priority",
+            Self::Agent => "Agent",
+            Self::Project => "Project",
+        }
+    }
+}
+
 /// Choices made in the TUI, kept in `prefs.toml`.
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct Prefs {
+    pub(crate) grouping: Grouping,
     /// Capturing a screen briefly switches tabs; the person said not to ask.
     pub(crate) preview_flicker_accepted: bool,
     /// The theme picked on the Settings page; wins over config.toml.
@@ -216,14 +260,21 @@ mod tests {
         )
         .unwrap();
         assert!(Prefs::load(&paths).preview_flicker_accepted);
+        assert_eq!(Prefs::load(&paths).grouping, Grouping::Priority);
     }
 
     #[test]
     fn prefs_round_trip() {
         let (_tmp, paths) = fixture_paths();
-        let prefs = Prefs { preview_flicker_accepted: true, theme: Some("gruvbox".into()), load_error: None };
+        let prefs = Prefs {
+            grouping: Grouping::Project,
+            preview_flicker_accepted: true,
+            theme: Some("gruvbox".into()),
+            load_error: None,
+        };
         prefs.save(&paths);
         let loaded = Prefs::load(&paths);
+        assert_eq!(loaded.grouping, Grouping::Project);
         assert!(loaded.preview_flicker_accepted);
         assert_eq!(loaded.theme.as_deref(), Some("gruvbox"));
     }

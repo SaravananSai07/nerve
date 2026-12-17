@@ -21,6 +21,7 @@ fn run_cli(args: &[&str], home: &std::path::Path, config: &std::path::Path) -> (
         // nerve also scans $CLAUDE_CONFIG_DIR; don't let the developer's
         // real sessions leak into the fixture.
         .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -104,4 +105,14 @@ fn unknown_command_is_refused() {
     let (code, _stdout, stderr) = run_cli(&["frobnicate", "--list"], &home, &config);
     assert_eq!(code, 2, "stderr: {stderr}");
     assert!(stderr.contains("unknown command"), "stderr: {stderr}");
+}
+
+#[test]
+fn an_unavailable_codex_owner_reports_to_stderr_only() {
+    let (_tmp, home, config) = fixture_dirs();
+    std::fs::write(config.join("config.toml"), "[codex]\nsocket = '~/absent.sock'\n").unwrap();
+    let (code, stdout, stderr) = run_cli(&["--dump"], &home, &config);
+    assert_eq!(code, 0);
+    assert_eq!(stdout.trim(), "[]");
+    assert!(stderr.contains("Codex unavailable"));
 }

@@ -5,6 +5,16 @@ use serde::Serialize;
 
 use crate::util::sanitize::Sanitised;
 
+/// One line of a transcript.
+#[derive(Clone, Debug, PartialEq, Hash)]
+pub(crate) enum Said {
+    You(String),
+    Assistant(String),
+    Progress(String),
+    Failure(String),
+    Tool(String),
+}
+
 /// Consecutive `propose_state` calls required before the visible
 /// state actually changes. Defends against flicker in upstream
 /// signals (CPU spikes, transient file rewrites).

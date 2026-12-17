@@ -95,7 +95,7 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, p: &SyncPage, ink: &Ink, them
     let c_state = if wide { 62 } else { 40 };
     for (i, f) in p.folders.iter().enumerate() {
         let Some(v) = &f.mine else { continue };
-        let key = RowKey { device: None, id: format!("folder:{}", f.name) };
+        let key = RowKey { origin: crate::tui::model::Origin::Claude, device: None, id: format!("folder:{}", f.name) };
         let sel = i == p.cursor;
         let mut l = Ln::new().with_key(&key);
         if sel {

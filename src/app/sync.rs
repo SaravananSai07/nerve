@@ -139,7 +139,11 @@ impl App {
             return self.say("No other devices yet: press c in Settings to connect one.");
         }
         let mut cands: Vec<(std::path::PathBuf, String, String)> = Vec::new();
-        for r in self.rows.iter().filter(|r| r.is_local() && !r.private && !r.synced) {
+        for r in self
+            .rows
+            .iter()
+            .filter(|r| r.key.origin == crate::tui::model::Origin::Claude && r.is_local() && !r.private && !r.synced)
+        {
             let Some(cwd) = self.registry.get(&r.key.id).map(|s| s.cwd.clone()) else { continue };
             if !cands.iter().any(|c| c.0 == cwd) {
                 cands.push((cwd.clone(), crate::paths::tilde(&cwd.to_string_lossy()), r.project.clone()));

@@ -3,11 +3,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyModifiers, MouseEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::buffer::Buffer;
 use ratatui::DefaultTerminal;
 
 use crate::config::{Config, Prefs};
-use crate::detect::worker::DiscoveryWorker;
+use crate::detect::{codex, worker::DiscoveryWorker};
 use crate::log_info;
 use crate::notify::NotifyBook;
 use crate::notify::{self, Alert, Click, Notifier};
@@ -17,13 +18,14 @@ use crate::state::registry::SessionRegistry;
 use crate::state::session::{DiscoverySnapshot, SessionState};
 use crate::terminal::ShutdownFlag;
 use crate::tui::dialog::Dialog;
-use crate::tui::model::{self, Band, Row, RowKey, Said, Status};
+use crate::tui::model::{self, Band, Group, Origin, Row, RowKey, Said, Status};
 use crate::tui::theme::Theme;
 use crate::tui::{Body, DetailView, Footer, Page, View};
 use crate::util::sanitize::Sanitised;
 
 mod dialog;
 mod fleet;
+mod selection;
 mod sessions;
 use sessions::WHEEL;
 mod settings;
@@ -35,6 +37,8 @@ mod sync;
 const MIN_LOOP_INTERVAL: Duration = Duration::from_millis(50);
 /// A spinner frame, and how often the screen redraws while one shows.
 const FRAME: Duration = Duration::from_millis(100);
+/// Maximum interval between two clicks on the same session.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// How long a message stays on the bottom line.
 const TOAST: Duration = Duration::from_millis(3500);
 /// How long a row that arrived or was landed on stays lit, in two beats.
@@ -81,6 +85,8 @@ struct Ui {
     open: bool,
     /// The prompt being typed into the panel.
     compose: Option<crate::tui::editor::Editor>,
+    filter: Option<Origin>,
+    expanded: bool,
     find: Option<String>,
     finding: bool,
     toast: Option<(String, Instant)>,
@@ -109,9 +115,27 @@ struct Ui {
     width: u16,
     /// The window title last set, so it is only written on change.
     title: String,
+    /// The session drawn on each screen line last frame, for clicks.
+    hits: Vec<Option<RowKey>>,
+    /// Text being dragged over, or dragged over and waiting for `c`.
+    selection: Option<selection::Selection>,
+    /// The last plain left click's session and when, for a double click.
+    last_click: Option<(RowKey, Instant)>,
+    /// Until when the tmux mouse reminder may show.
+    tmux_mouse_until: Option<Instant>,
+}
+
+/// Shown briefly when discovery finds mouse off in nerve's tmux.
+const TMUX_MOUSE: &str = "tmux mouse off · Enable: tmux set mouse on";
+
+/// Only the open conversation. Spinner frames and scrolling reuse wrapped lines.
+struct Layout {
+    fingerprint: u64,
+    lines: Vec<crate::tui::paint::Ln>,
 }
 
 pub(crate) struct App {
+    layout: Option<Layout>,
     paths: Paths,
     shutdown: ShutdownFlag,
     config: Config,
@@ -119,6 +143,7 @@ pub(crate) struct App {
     /// Discovery runs on its own thread; the UI never blocks on `ps -eo`
     /// forks or slow JSONL reads.
     discovery: DiscoveryWorker,
+    observed: codex::Snapshot,
     /// While the host terminal is in the background nerve skips drawing
     /// and the worker keeps the registry warm.
     focused: bool,
@@ -140,6 +165,7 @@ pub(crate) struct App {
     /// The transcript the open session wants.
     transcript_path: Option<PathBuf>,
     rows: Vec<Row>,
+    groups: Vec<Group>,
     /// When the app started: the spinner turns by the clock.
     epoch: Instant,
     last_tick: Instant,
@@ -189,6 +215,7 @@ impl App {
             paths.statusline_dir(),
             paths.land_file(),
             shutdown.clone(),
+            codex::Source::from_config(&config.codex),
         )
         .expect("discovery worker must start");
 
@@ -198,7 +225,9 @@ impl App {
             ui: Ui { toast: first_message.map(|m| (m, Instant::now() + Duration::from_secs(5))), ..Ui::default() },
             paths,
             shutdown,
+            observed: Default::default(),
             config,
+            layout: None,
             registry: SessionRegistry::new(),
             discovery,
             focused: true,
@@ -211,6 +240,7 @@ impl App {
             transcripts: HashMap::new(),
             transcript_path: None,
             rows: Vec::new(),
+            groups: Vec::new(),
             epoch: Instant::now(),
             last_tick: Instant::now(),
             last_stale_sweep: Instant::now(),
@@ -268,9 +298,9 @@ impl App {
 
         while !self.should_quit && !self.shutdown.requested() && crate::terminal::tty_alive() {
             let loop_start = Instant::now();
-            if self.focused {
-                self.draw(terminal)?;
-            }
+            // Copy from the frame actually on screen, without storing it.
+            let frame = if self.focused { Some(self.draw(terminal)?) } else { None };
+            let buf = frame.as_ref().map(|f| f.buffer);
             let refresh = Duration::from_millis(self.config.general.refresh_interval_ms);
             let wait = match (self.focused, self.animating()) {
                 (false, _) => Duration::from_millis(250),
@@ -278,35 +308,20 @@ impl App {
                 (true, false) => refresh,
             };
             if event::poll(wait)? {
-                match event::read()? {
-                    ev @ (Event::Key(_) | Event::Mouse(_) | Event::Paste(_)) => {
-                        self.handle_event(ev);
-                        // Fast typing arrives as many keys at once, a
-                        // wheel turn as many scrolls: take them all
-                        // before drawing again.
-                        while event::poll(Duration::ZERO)? {
-                            self.handle_event(event::read()?);
-                        }
-                        self.rebuild();
+                // Drain bursts of keys, wheel steps and drags without
+                // dropping intervening resize or focus events.
+                let mut displayed = buf;
+                loop {
+                    let ev = event::read()?;
+                    if matches!(ev, Event::Resize(..) | Event::FocusGained | Event::FocusLost) {
+                        displayed = None;
                     }
-                    Event::FocusGained => {
-                        self.focused = true;
-                        // Started outside a supported terminal and moved
-                        // into one since: pick it up now.
-                        if !self.bridge.is_active() {
-                            self.bridge = detect_bridge(&self.paths);
-                        }
-                    }
-                    Event::FocusLost => self.focused = false,
-                    Event::Resize(_, _) => {
-                        // Coalesce a window-edge drag into one redraw.
-                        while event::poll(Duration::from_millis(0))? {
-                            if !matches!(event::read()?, Event::Resize(_, _)) {
-                                break;
-                            }
-                        }
+                    self.handle_event(ev, displayed);
+                    if !event::poll(Duration::ZERO)? {
+                        break;
                     }
                 }
+                self.rebuild();
             }
             // Discovery is drained every pass, so a transcript shows the
             // moment it is read; the rest waits for the refresh tick.
@@ -315,6 +330,7 @@ impl App {
             } else if self.drain() {
                 self.rebuild();
             }
+            self.discovery.want_codex(self.open_here().filter(|k| k.origin == Origin::Codex).map(|k| k.id.as_str()));
             self.share_viewing();
             self.floor_iteration(loop_start);
         }
@@ -337,9 +353,25 @@ impl App {
     /// Something on screen moves: a working or starting session's
     /// spinner, or the panel waiting for its transcript.
     fn animating(&self) -> bool {
-        self.ui.page == Page::Sessions
-            && (self.rows.iter().any(|r| matches!(r.status, Status::Working | Status::Starting))
-                || self.transcript_path.as_ref().is_some_and(|p| !self.transcripts.contains_key(p)))
+        if self.ui.page != Page::Sessions {
+            return false;
+        }
+        let list = !self.ui.open || self.ui.width >= crate::tui::SPLIT_AT;
+        let spinner = list
+            && self
+                .groups
+                .iter()
+                .flat_map(|g| &g.rows)
+                .any(|&i| matches!(self.rows[i].status, Status::Working | Status::Starting));
+        spinner
+            || self.transcript_path.as_ref().is_some_and(|p| !self.transcripts.contains_key(p))
+            || (self.ui.open
+                && self.cur_row().is_some_and(|r| {
+                    r.status == Status::Starting
+                        || (r.key.origin == Origin::Codex
+                            && self.observed.online
+                            && self.observed.transcript(&r.key.id).is_none())
+                }))
     }
 
     /// Background work for one quiet tick: discovery, the agent's view,
@@ -368,7 +400,26 @@ impl App {
         if self.ui.toast.as_ref().is_some_and(|(_, until)| now >= *until) {
             self.ui.toast = None;
         }
+        if self.ui.tmux_mouse_until.is_some_and(|until| now >= until) {
+            self.ui.tmux_mouse_until = None;
+        }
         self.rebuild();
+    }
+
+    /// The tmux mouse reminder, only over the plain Sessions list.
+    fn notice(&self, now: Instant) -> Option<&'static str> {
+        let ui = &self.ui;
+        let plain = self.focused
+            && ui.page == Page::Sessions
+            && !ui.open
+            && ui.dialog.is_none()
+            && ui.toast.is_none()
+            && ui.confirm.is_none()
+            && ui.compose.is_none()
+            && !ui.finding
+            && ui.find.is_none()
+            && ui.selection.is_none();
+        ui.tmux_mouse_until.filter(|until| plain && now < *until).map(|_| TMUX_MOUSE)
     }
 
     /// Take what discovery and finished actions sent; true if anything
@@ -376,6 +427,11 @@ impl App {
     fn drain(&mut self) -> bool {
         let drained = self.discovery.drain();
         let mut any = drained.sessions.is_some() || drained.transcript.is_some() || drained.land.is_some();
+        if let Some(latest) = drained.codex {
+            self.notify_codex(&latest);
+            self.observed = latest;
+            any = true;
+        }
         if let Some(scan) = drained.sessions {
             self.take_scan(scan);
         }
@@ -385,11 +441,54 @@ impl App {
         if let Some(land) = drained.land {
             self.land(&land);
         }
+        if drained.tmux_mouse_off {
+            self.ui.tmux_mouse_until = Some(Instant::now() + Duration::from_secs(6));
+            any = true;
+        }
         while let Ok(msg) = self.action_rx.try_recv() {
             self.say(msg);
             any = true;
         }
         any
+    }
+
+    /// Codex is never published to the sync agent. Only this TUI can
+    /// announce a verified transition, never initial discovery/reconnection.
+    fn notify_codex(&self, next: &codex::Snapshot) {
+        if !next.online || std::sync::Arc::ptr_eq(&next.threads, &self.observed.threads) {
+            return;
+        }
+        for t in next.threads.iter() {
+            let Some(alert) = self.codex_alert(t, next.epoch) else { continue };
+            let click =
+                Click { device: self.me.clone(), session: format!("codex:{}", t.id), focus: self.bridge.own_tab() };
+            self.notifier.send(&format!("Codex · {}", alert.title(&self.me)), t.name.as_str(), &click);
+        }
+    }
+
+    fn codex_alert(&self, t: &codex::Thread, epoch: u64) -> Option<Alert> {
+        use codex::Activity;
+        if self.observed.epoch != epoch {
+            return None;
+        }
+        let prev = self.observed.threads.iter().find(|p| p.id == t.id)?;
+        // An owner may confirm a finish only after an earlier status lookup
+        // failed and already put the runtime in Idle. Never replay it.
+        let confirmed = epoch != 0 && t.completed && !prev.completed;
+        if prev.activity == t.activity && !confirmed {
+            return None;
+        }
+        let prefs = &self.notify_book().prefs;
+        let open = self.open_here().is_some_and(|k| k.origin == Origin::Codex && k.id == t.id.as_str());
+        match t.activity {
+            Activity::Permission if prefs.attention_on(&self.me) => Some(Alert::Permission),
+            Activity::Question if prefs.attention_on(&self.me) => Some(Alert::Question),
+            Activity::Failed if prefs.attention_on(&self.me) => Some(Alert::Failed),
+            Activity::Idle if t.completed && notify::tell_finished(&prefs.finished, &self.me, open) => {
+                Some(Alert::Finished)
+            }
+            _ => None,
+        }
     }
 
     /// Apply a discovery scan and show this device's notifications,
@@ -416,7 +515,8 @@ impl App {
                     if notify::tell_finished(
                         book.finished_to(&note.id),
                         &self.me,
-                        self.open_here().is_some_and(|k| k.device.is_none() && k.id == note.id),
+                        self.open_here()
+                            .is_some_and(|k| k.origin == Origin::Claude && k.device.is_none() && k.id == note.id),
                     ) =>
                 {
                     (Alert::Finished, note.name.to_string())
@@ -437,7 +537,10 @@ impl App {
     /// Tell the sync agent what `open_here` became, on change only. It may
     /// be another process (`nerve sync agent`), so the agent notifies.
     fn share_viewing(&mut self) {
-        let now = self.open_here().map(|k| (k.device.clone().unwrap_or_else(|| self.me.clone()), k.id.clone()));
+        let now = self
+            .open_here()
+            .filter(|k| k.origin == Origin::Claude)
+            .map(|k| (k.device.clone().unwrap_or_else(|| self.me.clone()), k.id.clone()));
         if now == self.ui.viewing {
             return;
         }
@@ -450,11 +553,15 @@ impl App {
     /// Rebuild the rows from discovery and the agent's view, keep the
     /// cursor on its session, and follow the open session's transcript.
     fn rebuild(&mut self) {
-        let rows: Vec<Row> = {
+        let mut rows: Vec<Row> = {
             let facts = self.local_facts();
             self.registry.sessions().map(|s| model::local_row(s, facts.as_ref())).collect()
         };
-        let rows = [rows, self.peer_rows(), self.start_rows(), self.approval_rows()].concat();
+        let now = crate::util::now_secs();
+        rows.extend(self.observed.threads.iter().map(|t| model::codex_row(t, self.observed.online, now)));
+        rows.extend(self.peer_rows());
+        rows.extend(self.start_rows());
+        rows.extend(self.approval_rows());
         // Light up a row the moment it starts needing you.
         let first = self.ui.seen_bands.is_empty();
         for r in &rows {
@@ -474,7 +581,14 @@ impl App {
         }
         self.rows = rows;
         if let Some((key, at)) = self.ui.landing.take() {
-            if let Some(r) = self.rows.iter().find(|r| r.key == key) {
+            if let Some(r) = self.rows.iter().find(|r| {
+                r.key == key
+                    || (r.status == Status::Request
+                        && key.origin == Origin::Claude
+                        && key.device == r.key.device
+                        && key.id == r.key.id)
+            }) {
+                let key = r.key.clone();
                 self.ui.open = r.status != Status::Request;
                 self.ui.cur = Some(key.clone());
                 self.ui.flash = Some((key, Instant::now()));
@@ -482,13 +596,16 @@ impl App {
                 self.ui.landing = Some((key, at));
             }
         }
-        let order = self.order();
-        if !self.ui.cur.as_ref().is_some_and(|k| order.contains(k)) {
-            self.ui.cur = order.first().cloned();
+        self.groups = model::arrange(&self.rows, self.prefs.grouping, self.ui.filter, self.ui.find.as_deref());
+        let mut visible = self.groups.iter().flat_map(|g| &g.rows).map(|&i| &self.rows[i].key);
+        if !visible.clone().any(|k| Some(k) == self.ui.cur.as_ref()) {
+            self.ui.cur = visible.next().cloned();
             self.ui.compose = None;
         }
         let want = match (&self.ui.cur, self.ui.open && self.ui.page == Page::Sessions) {
-            (Some(k), true) if k.device.is_none() => self.registry.get(&k.id).and_then(|s| s.jsonl_path.clone()),
+            (Some(k), true) if k.origin == Origin::Claude && k.device.is_none() => {
+                self.registry.get(&k.id).and_then(|s| s.jsonl_path.clone())
+            }
             _ => None,
         };
         if want != self.transcript_path {
@@ -497,17 +614,16 @@ impl App {
         }
         // Another session starts at its newest lines.
         if self.ui.scroll_for != self.ui.cur {
+            self.ui.screen = None;
             self.ui.scroll.set(0);
+            self.ui.expanded = false;
             self.ui.scroll_for = self.ui.cur.clone();
         }
     }
 
     /// Row keys in screen order, after the find filter.
     fn order(&self) -> Vec<RowKey> {
-        model::arrange(&self.rows, self.ui.find.as_deref())
-            .into_iter()
-            .flat_map(|(_, rows)| rows.into_iter().map(|r| r.key.clone()))
-            .collect()
+        self.groups.iter().flat_map(|g| &g.rows).map(|&i| self.rows[i].key.clone()).collect()
     }
 
     fn row(&self, key: &RowKey) -> Option<&Row> {
@@ -521,44 +637,124 @@ impl App {
     /// A notification click: `<device>/<session>`.
     fn land(&mut self, land: &str) {
         let Some((device, id)) = land.split_once('/') else { return };
-        let key = RowKey { device: (device != self.me).then(|| device.to_string()), id: id.to_string() };
+        let (origin, id) = match id.strip_prefix("codex:") {
+            Some(tid) if device == self.me => (Origin::Codex, tid),
+            _ => (Origin::Claude, id),
+        };
+        let key = RowKey {
+            origin,
+            device: (device != self.me).then(|| device.to_string()),
+            id: Sanitised::new(id).into_string(),
+        };
+        self.ui.filter = None;
+        self.ui.compose = None;
         self.ui.page = Page::Sessions;
         self.ui.dialog = None;
         self.ui.confirm = None;
         self.ui.find = None;
         self.ui.finding = false;
+        self.ui.selection = None;
+        self.ui.last_click = None;
         self.ui.landing = Some((key, Instant::now()));
     }
 }
 
 impl App {
-    pub(super) fn handle_event(&mut self, ev: Event) {
+    /// `buf` is the last displayed frame, borrowed only while handling input.
+    pub(super) fn handle_event(&mut self, ev: Event, buf: Option<&Buffer>) {
+        if !matches!(&ev, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) | MouseEventKind::Moved))
+        {
+            self.ui.last_click = None;
+        }
         match ev {
-            Event::Key(k) => self.handle_key(k.code, k.modifiers),
-            Event::Paste(text) => self.paste(&text),
-            // The wheel scrolls the transcript under the pointer, and
-            // moves through lists everywhere else, as arrows would.
-            Event::Mouse(m) => {
-                let up = match m.kind {
-                    MouseEventKind::ScrollUp => true,
-                    MouseEventKind::ScrollDown => false,
-                    _ => return,
-                };
-                let free = self.ui.dialog.is_none()
-                    && self.ui.confirm.is_none()
-                    && self.ui.compose.is_none()
-                    && !self.ui.finding;
-                if free
-                    && self.ui.page == Page::Sessions
-                    && self.ui.open
-                    && crate::tui::sessions::over_panel(self.ui.width, m.column)
-                {
-                    self.scroll_by(if up { WHEEL as isize } else { -(WHEEL as isize) });
-                } else {
-                    self.handle_key(if up { KeyCode::Up } else { KeyCode::Down }, KeyModifiers::NONE);
+            Event::Key(k)
+                if k.code == KeyCode::Char('c')
+                    && k.modifiers.is_empty()
+                    && self.ui.selection.as_ref().is_some_and(selection::Selection::moved) =>
+            {
+                if let (Some(s), Some(frame)) = (self.ui.selection.take(), buf) {
+                    self.copy_text(s.text(frame), "Selection");
                 }
             }
-            _ => {}
+            Event::Key(k) => self.handle_key(k.code, k.modifiers),
+            Event::Paste(text) => {
+                self.ui.selection = None;
+                self.paste(&text);
+            }
+            Event::Mouse(m) => self.mouse(m, buf),
+            Event::FocusGained | Event::FocusLost => {
+                self.ui.selection = None;
+                self.focused = ev == Event::FocusGained;
+                if self.focused && !self.bridge.is_active() {
+                    self.bridge = detect_bridge(&self.paths);
+                }
+            }
+            Event::Resize(..) => self.ui.selection = None,
+        }
+    }
+
+    /// The wheel scrolls the transcript under the pointer, and moves
+    /// through lists everywhere else, as arrows would. On the Sessions
+    /// page a left drag selects text and a left click (on release, without
+    /// moving) selects the session. A second click opens its panel.
+    fn mouse(&mut self, m: MouseEvent, buf: Option<&Buffer>) {
+        let free =
+            self.ui.dialog.is_none() && self.ui.confirm.is_none() && self.ui.compose.is_none() && !self.ui.finding;
+        let sessions = free && self.ui.page == Page::Sessions;
+        let up = match m.kind {
+            MouseEventKind::ScrollUp => true,
+            MouseEventKind::ScrollDown => false,
+            MouseEventKind::Down(MouseButton::Left) => {
+                let open = self.ui.open && self.cur_row().is_some();
+                self.ui.selection = buf.filter(|_| sessions).and_then(|b| {
+                    let key = crate::tui::sessions::hit(&self.ui.hits, open, b.area.width, m.column, m.row).cloned();
+                    selection::Selection::new(b.area, m.column, m.row, open, key)
+                });
+                return;
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(s) = &mut self.ui.selection {
+                    // Even dragging back to the initial cell is not a click.
+                    s.pressed = None;
+                    s.to(m.column, m.row);
+                }
+                return;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let last = self.ui.last_click.take();
+                let Some(mut s) = self.ui.selection.take() else { return };
+                s.to(m.column, m.row);
+                if s.moved() {
+                    self.ui.selection = Some(s);
+                    return;
+                }
+                let Some(key) = s.pressed.filter(|_| sessions) else { return };
+                let Some(row) = self.row(&key) else { return };
+                let request = row.status == Status::Request;
+                let now = Instant::now();
+                let double = last.is_some_and(|(k, at)| k == key && now.duration_since(at) < DOUBLE_CLICK);
+                // A device's request is reviewed, never opened or approved by a click.
+                if !request {
+                    if double {
+                        self.ui.open = true;
+                    } else {
+                        self.ui.last_click = Some((key.clone(), now));
+                    }
+                }
+                self.select_row(key);
+                return;
+            }
+            MouseEventKind::Down(_) => {
+                self.ui.selection = None;
+                return;
+            }
+            _ => return,
+        };
+        self.ui.selection = None;
+        if sessions && self.ui.open && crate::tui::sessions::over_panel(self.ui.width, m.column) {
+            self.scroll_by(if up { WHEEL as isize } else { -(WHEEL as isize) });
+        } else {
+            self.handle_key(if up { KeyCode::Up } else { KeyCode::Down }, KeyModifiers::NONE);
         }
     }
 
@@ -567,6 +763,9 @@ impl App {
         // or Shift can't defeat it.
         if matches!(code, KeyCode::Char('c' | 'C')) && modifiers.contains(KeyModifiers::CONTROL) {
             self.should_quit = true;
+            return;
+        }
+        if self.ui.selection.take().is_some() && code == KeyCode::Esc {
             return;
         }
         if let Some(c) = self.ui.confirm.take() {
@@ -609,10 +808,49 @@ impl App {
         }
     }
 
+    fn current_transcript(&self) -> Option<&[Said]> {
+        let r = self.cur_row()?;
+        if matches!(r.status, Status::Starting | Status::NotStarted) {
+            return Some(&r.tail);
+        }
+        if r.key.origin == Origin::Codex {
+            let chat = self.observed.transcript(&r.key.id);
+            return if self.observed.online { chat } else { Some(chat.unwrap_or_default()) };
+        }
+        if !r.is_local() {
+            return Some(self.remote_transcript(&r.key).unwrap_or(&r.tail));
+        }
+        match &self.transcript_path {
+            Some(p) => self.transcripts.get(p).map(Vec::as_slice),
+            None => Some(&[]),
+        }
+    }
+
+    fn prepare_layout(&mut self) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let Some(said) = self.open_here().and_then(|_| self.current_transcript()) else {
+            self.layout = None;
+            return;
+        };
+        let width = crate::tui::sessions::panel_width(self.ui.width);
+        let mut hash = DefaultHasher::new();
+        (width, self.theme_index, self.ui.expanded, &self.ui.cur, said).hash(&mut hash);
+        let fingerprint = hash.finish();
+        if self.layout.as_ref().is_none_or(|l| l.fingerprint != fingerprint) {
+            let ink = crate::tui::paint::Ink::new(self.theme());
+            let lines = crate::tui::detail::transcript(said, &ink, width, self.ui.expanded);
+            self.layout = Some(Layout { fingerprint, lines });
+        }
+    }
+
     /// Draw a frame. Until nerve has found its own Ghostty tab, the window
     /// title is the probe's marker.
-    pub(super) fn draw(&mut self, terminal: &mut DefaultTerminal) -> std::io::Result<()> {
+    pub(super) fn draw<'a>(
+        &mut self,
+        terminal: &'a mut DefaultTerminal,
+    ) -> std::io::Result<ratatui::CompletedFrame<'a>> {
         self.ui.width = terminal.size()?.width;
+        self.prepare_layout();
         let need = self.rows.iter().filter(|r| r.status.band() == Band::Need).count();
         let title = match self.bridge.probe_title() {
             Some(marker) => marker.to_string(),
@@ -626,7 +864,6 @@ impl App {
             }
             self.ui.title = title;
         }
-        let bands = model::arrange(&self.rows, self.ui.find.as_deref());
         let body = self.body();
         let footer = self.footer(&body);
         let now = Instant::now();
@@ -646,21 +883,19 @@ impl App {
             me: &self.me,
             others_online: self.others_online(),
             rows: &self.rows,
-            bands: &bands,
+            groups: &self.groups,
+            grouping: self.prefs.grouping,
+            filter: self.ui.filter,
+            codex_online: (!self.observed.threads.is_empty()
+                || (self.config.codex.enabled && self.config.codex.socket.is_some()))
+            .then_some(self.observed.online),
             cur: self.ui.cur.as_ref(),
             open: self.ui.open,
             find: self.ui.find.as_deref(),
             flash,
             spin: (self.epoch.elapsed().as_millis() / FRAME.as_millis()) as usize,
             detail: DetailView {
-                transcript: match self.cur_row() {
-                    Some(r) if matches!(r.status, Status::Starting | Status::NotStarted) => None,
-                    Some(r) if !r.is_local() => self.remote_transcript(&r.key),
-                    _ => match &self.transcript_path {
-                        Some(p) => self.transcripts.get(p).map(Vec::as_slice),
-                        None => Some(&[]),
-                    },
-                },
+                transcript: self.layout.as_ref().map(|l| l.lines.as_slice()),
                 scroll: &self.ui.scroll,
                 screen,
                 compose: self.ui.compose.as_ref(),
@@ -670,9 +905,18 @@ impl App {
             body,
             footer,
             dialog: self.ui.dialog.as_ref(),
+            notice: self.notice(now),
         };
-        terminal.draw(|frame| crate::tui::draw(frame, &view))?;
-        Ok(())
+        let selection = self.ui.selection.as_ref();
+        let mut hits = Vec::new();
+        let frame = terminal.draw(|frame| {
+            hits = crate::tui::draw(frame, &view);
+            if let Some(s) = selection {
+                s.highlight(frame.buffer_mut());
+            }
+        })?;
+        self.ui.hits = hits;
+        Ok(frame)
     }
 
     /// The page being shown, built from the app's state.
@@ -712,6 +956,9 @@ impl App {
         if self.ui.finding {
             return Footer::Find(self.ui.find.clone().unwrap_or_default());
         }
+        if self.ui.selection.as_ref().is_some_and(selection::Selection::moved) {
+            return Footer::Hints(vec![("c", "Copy selection".into()), ("Esc", "Clear".into())]);
+        }
         if let Some((t, _)) = &self.ui.toast {
             return Footer::Toast(t.clone());
         }
@@ -738,8 +985,10 @@ impl App {
             paths: Paths::at(dir),
             shutdown: ShutdownFlag::for_test(),
             config: Config::default(),
+            layout: None,
             registry: SessionRegistry::new(),
             discovery: DiscoveryWorker::idle(),
+            observed: Default::default(),
             ui: Ui::default(),
             focused: true,
             claude_installed: true,
@@ -753,6 +1002,7 @@ impl App {
             transcripts: HashMap::new(),
             transcript_path: None,
             rows: Vec::new(),
+            groups: Vec::new(),
             epoch: Instant::now(),
             last_tick: Instant::now(),
             last_stale_sweep: Instant::now(),
@@ -796,6 +1046,105 @@ mod app_tests {
     fn press(app: &mut App, code: KeyCode) {
         app.handle_key(code, KeyModifiers::NONE);
         app.rebuild();
+    }
+
+    #[test]
+    fn tmux_mouse_notice_shows_briefly_only_over_the_plain_list() {
+        let mut app = App::for_test(Bridge::NoOp, vec![]);
+        let now = Instant::now();
+        assert_eq!(app.notice(now), None);
+        app.ui.tmux_mouse_until = Some(now + Duration::from_secs(6));
+        assert_eq!(app.notice(now), Some(TMUX_MOUSE));
+        assert_eq!(app.notice(now + Duration::from_secs(6)), None, "expired");
+        app.focused = false;
+        assert_eq!(app.notice(now), None, "unfocused");
+        app.focused = true;
+        app.ui.finding = true;
+        assert_eq!(app.notice(now), None, "while finding");
+        app.ui.finding = false;
+        app.ui.page = Page::Sync;
+        assert_eq!(app.notice(now), None, "other page");
+    }
+
+    #[test]
+    fn delayed_codex_completion_alerts_once_and_never_on_reconnect() {
+        use codex::Activity;
+        let mut app = App::for_test(Bridge::NoOp, vec![]);
+        app.book.prefs.finished.insert(app.me.clone());
+        let mut row = codex::Thread {
+            id: Sanitised::new("turn"),
+            name: Sanitised::new("Build"),
+            cwd: Sanitised::default(),
+            model: None,
+            branch: None,
+            activity: Activity::Working,
+            since: 0,
+            completed: false,
+        };
+        app.observed.epoch = 1;
+        app.observed.threads = vec![row.clone()].into();
+        row.activity = Activity::Idle;
+        assert_eq!(app.codex_alert(&row, 1), None);
+        app.observed.threads = vec![row.clone()].into();
+        row.completed = true;
+        assert_eq!(app.codex_alert(&row, 2), None);
+        assert_eq!(app.codex_alert(&row, 1), Some(Alert::Finished));
+        app.observed.threads = vec![row.clone()].into();
+        assert_eq!(app.codex_alert(&row, 1), None);
+    }
+
+    #[test]
+    fn codex_does_not_target_a_claude_session_with_the_same_id() {
+        let mut app =
+            App::for_test(Bridge::NoOp, vec![snap("shared", SessionKind::Terminal, SessionState::Processing)]);
+        app.observed = codex::Snapshot {
+            online: true,
+            epoch: 1,
+            threads: vec![codex::Thread {
+                id: Sanitised::new("shared"),
+                name: Sanitised::new("Build"),
+                cwd: Sanitised::new("/tmp/x"),
+                activity: codex::Activity::Permission,
+                model: None,
+                branch: None,
+                since: 0,
+                completed: false,
+            }]
+            .into(),
+            chat: Some(("shared".into(), vec![Said::Assistant("hello".into())].into())),
+        };
+        app.land("laptop/codex:shared");
+        app.rebuild();
+        let key = app.ui.cur.clone().unwrap();
+        assert_eq!(key.origin, Origin::Codex);
+        assert_eq!(app.current_transcript().unwrap(), [Said::Assistant("hello".into())]);
+        for ch in "1inxprPtH".chars() {
+            press(&mut app, KeyCode::Char(ch));
+            assert!(app.toast_text().contains("Read-only"));
+            assert!(app.ui.compose.is_none() && app.ui.dialog.is_none() && app.ui.confirm.is_none());
+        }
+        app.share_viewing();
+        assert!(app.ui.viewing.is_none());
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('g'));
+            assert_eq!(app.ui.cur.as_ref(), Some(&key));
+            assert_eq!(app.groups[0].title, "Needs you");
+        }
+        press(&mut app, KeyCode::Char('f'));
+        assert_eq!(app.cur_row().unwrap().key.origin, Origin::Claude);
+        press(&mut app, KeyCode::Char('f'));
+        assert_eq!(app.cur_row().unwrap().key, key);
+        assert!(!app.animating(), "a filtered out spinner does not drive redraws");
+        app.ui.width = 120;
+        app.prepare_layout();
+        let first = app.layout.as_ref().unwrap().fingerprint;
+        app.ui.width = 80;
+        app.prepare_layout();
+        assert_ne!(first, app.layout.as_ref().unwrap().fingerprint);
+        app.observed.online = false;
+        press(&mut app, KeyCode::Char('!'));
+        assert_eq!(app.cur_row().unwrap().status, Status::Offline);
+        assert_eq!(app.order().len(), 2);
     }
 
     // Killing the desktop app's embedded claude from outside leaves the
@@ -881,7 +1230,7 @@ mod app_tests {
         let mut app = App::for_test(Bridge::NoOp, snaps);
         app.ui.width = 140;
         let wheel = |app: &mut App, kind, column| {
-            app.handle_event(Event::Mouse(MouseEvent { kind, column, row: 10, modifiers: KeyModifiers::NONE }));
+            app.handle_event(Event::Mouse(MouseEvent { kind, column, row: 10, modifiers: KeyModifiers::NONE }), None);
             app.rebuild();
         };
         press(&mut app, KeyCode::Enter);
@@ -905,6 +1254,102 @@ mod app_tests {
             press(&mut app, KeyCode::Up);
         }
         assert_eq!(app.ui.cur, app.order().first().cloned());
+    }
+
+    #[test]
+    fn a_click_moves_the_cursor_on_release_and_a_drag_selects() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind as K};
+        use ratatui::layout::Rect;
+        let mut app = App::for_test(
+            Bridge::NoOp,
+            vec![
+                snap("s1", SessionKind::Terminal, SessionState::WaitingForInput),
+                snap("s2", SessionKind::Terminal, SessionState::Idle),
+            ],
+        );
+        app.ui.width = 100;
+        let (first, other) = (app.order()[0].clone(), app.order()[1].clone());
+        app.ui.hits = vec![Some(other.clone()); 40];
+        let buf = Buffer::empty(Rect::new(0, 0, 100, 40));
+        let mouse = |app: &mut App, kind, column, row| {
+            app.handle_event(Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }), Some(&buf));
+            app.rebuild();
+        };
+        let left = MouseButton::Left;
+        mouse(&mut app, K::Down(left), 5, 10);
+        assert_eq!(app.ui.cur.as_ref(), Some(&first), "nothing happens on press");
+        // An intervening refresh put another session under the pointer.
+        app.ui.hits[8] = Some(first.clone());
+        mouse(&mut app, K::Up(left), 5, 10);
+        assert_eq!(app.ui.cur.as_ref(), Some(&other), "a click puts the cursor there");
+        assert!(app.ui.selection.is_none() && !app.ui.open && app.ui.sending.is_none() && app.ui.confirm.is_none());
+        app.ui.cur = Some(first.clone());
+        mouse(&mut app, K::Down(left), 2, 3);
+        mouse(&mut app, K::Drag(left), 30, 5);
+        mouse(&mut app, K::Up(left), 30, 5);
+        assert_eq!(app.ui.cur.as_ref(), Some(&first), "a drag is not a click");
+        assert!(app.ui.selection.is_some());
+        assert_eq!(keys(&app), ["c", "Esc"]);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.ui.selection.is_none() && app.ui.find.is_none());
+        mouse(&mut app, K::Down(left), 2, 3);
+        mouse(&mut app, K::Drag(left), 30, 5);
+        mouse(&mut app, K::ScrollDown, 2, 3);
+        assert!(app.ui.selection.is_none(), "the wheel clears it");
+        app.ui.cur = Some(first.clone());
+        app.ui.dialog = Some(Dialog::Keys);
+        mouse(&mut app, K::Down(left), 5, 10);
+        mouse(&mut app, K::Up(left), 5, 10);
+        assert!(app.ui.selection.is_none() && app.ui.cur.as_ref() != Some(&other), "not behind a dialog");
+        app.ui.dialog = None;
+        mouse(&mut app, K::Down(left), 2, 3);
+        app.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.should_quit, "Ctrl+C still quits");
+    }
+
+    #[test]
+    fn a_double_click_on_one_session_opens_it() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind as K};
+        let mut app = App::for_test(
+            Bridge::NoOp,
+            vec![
+                snap("s1", SessionKind::Terminal, SessionState::Idle),
+                snap("s2", SessionKind::Terminal, SessionState::Idle),
+            ],
+        );
+        app.ui.width = 100;
+        let (a, b) = (app.order()[0].clone(), app.order()[1].clone());
+        app.ui.hits = vec![Some(a.clone()); 20];
+        app.ui.hits.extend(vec![Some(b.clone()); 20]);
+        let buf = Buffer::empty(ratatui::layout::Rect::new(0, 0, 100, 40));
+        let mouse = |app: &mut App, kind, row| {
+            app.handle_event(
+                Event::Mouse(MouseEvent { kind, column: 5, row, modifiers: KeyModifiers::NONE }),
+                Some(&buf),
+            );
+            app.rebuild();
+        };
+        let click = |app: &mut App, row| {
+            mouse(app, K::Down(MouseButton::Left), row);
+            mouse(app, K::Up(MouseButton::Left), row);
+        };
+        click(&mut app, 5);
+        assert!(!app.ui.open, "one click only selects");
+        click(&mut app, 25);
+        assert!(!app.ui.open && app.ui.cur.as_ref() == Some(&b), "different rows");
+        click(&mut app, 25);
+        assert!(app.ui.open && app.ui.cur.as_ref() == Some(&b), "a double click opens");
+        app.ui.open = false;
+        click(&mut app, 5);
+        app.ui.last_click.as_mut().unwrap().1 -= DOUBLE_CLICK;
+        click(&mut app, 5);
+        assert!(!app.ui.open, "too slow");
+        mouse(&mut app, K::Down(MouseButton::Left), 5);
+        mouse(&mut app, K::Drag(MouseButton::Left), 30);
+        mouse(&mut app, K::Drag(MouseButton::Left), 5);
+        mouse(&mut app, K::Up(MouseButton::Left), 5);
+        click(&mut app, 5);
+        assert!(!app.ui.open, "a drag is not a click");
     }
 
     #[test]
@@ -1008,7 +1453,7 @@ mod app_tests {
         use crate::tui::dialog::{Dialog, Landing};
         let mut app = App::for_test(Bridge::NoOp, Vec::new());
         app.ui.dialog = Some(Dialog::Review {
-            key: RowKey { device: None, id: "a1".into() },
+            key: RowKey { origin: Origin::Claude, device: None, id: "a1".into() },
             title: "t".into(),
             detail: String::new(),
             words: None,
@@ -1038,9 +1483,9 @@ mod app_tests {
         app.claude_installed = false;
         assert_eq!(keys(&app), ["Tab", "?", "q"]);
         app.scan(vec![snap("s1", SessionKind::Terminal, SessionState::Idle)]);
-        assert_eq!(keys(&app), ["↵", "n", "t", "/", "Tab", "?"]);
+        assert_eq!(keys(&app), ["↵", "n", "t", "c", "/", "f", "Tab", "?"]);
         app.ui.open = true;
-        assert_eq!(keys(&app), ["n", "t", "Esc", "Tab", "?"]);
+        assert_eq!(keys(&app), ["n", "t", "c", "Esc", "f", "Tab", "?"]);
         app.ui.page = Page::Sync;
         assert_eq!(keys(&app), ["c", "Tab", "?"], "sync not running");
         app.ui.page = Page::Settings;

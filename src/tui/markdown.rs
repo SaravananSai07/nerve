@@ -1,4 +1,4 @@
-//! Claude's markdown, as far as a terminal shows it. Headings, lists,
+//! Conversation markdown, as far as a terminal shows it. Headings, lists,
 //! quotes, code blocks and tables keep their shape; `**bold**` and
 //! `` `code` `` keep their look; everything else wraps as text.
 

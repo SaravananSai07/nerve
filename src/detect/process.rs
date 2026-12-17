@@ -21,7 +21,7 @@ pub(crate) struct ProcessTable {
     procs: Vec<ProcessInfo>,
     pid_index: PidIndex,
     child_map: HashMap<u32, Vec<u32>>,
-    snapshot_at: Instant,
+    pub(super) snapshot_at: Instant,
 }
 
 impl ProcessTable {

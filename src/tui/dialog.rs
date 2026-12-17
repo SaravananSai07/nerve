@@ -205,9 +205,12 @@ pub(crate) enum Connect {
 /// The keys list, also the source for `?`.
 pub(crate) const KEYS: &[(&str, &str)] = &[
     ("j k  ↑ ↓", "Move"),
-    ("↵", "Open the session"),
+    ("↵", "Open (or double-click)"),
     ("PgUp PgDn", "Scroll the transcript"),
-    ("1 to 9", "Answer the question"),
+    ("g", "Group: priority, agent, project"),
+    ("f  !", "Filter by agent / clear filters"),
+    ("e", "Expand or fold tools"),
+    ("1 to 9", "Answer the question (Claude)"),
     ("i", "Write a prompt"),
     ("n", "Who hears when it finishes"),
     ("p", "Keep private"),
@@ -216,12 +219,14 @@ pub(crate) const KEYS: &[(&str, &str)] = &[
     ("r", "Rename"),
     ("P", "Capture its screen"),
     ("H", "Hand it to another device"),
-    ("s", "Start a session on a device"),
+    ("s", "Start Claude on a device"),
     ("y  n", "Allow or refuse a request"),
+    ("c", "Copy the title or selection"),
+    ("click", "Select; drag text, then c"),
     ("c", "Connect a device (Settings)"),
     ("/", "Find"),
     ("Tab", "Sessions, Sync, Settings"),
-    ("Esc", "Back"),
+    ("Esc", "Back, or clear a selection"),
     ("q", "Quit"),
 ];
 
@@ -711,7 +716,7 @@ mod tests {
         let code = format!("nerve1{}", "b".repeat(200));
         let s = screen(&Dialog::Connect(Connect::Enter { buf: code, err: None }));
         assert_eq!(s.matches('b').count(), 200, "the whole pasted code shows: {s}");
-        let key = RowKey { device: None, id: "q".into() };
+        let key = RowKey { origin: crate::tui::model::Origin::Claude, device: None, id: "q".into() };
         let s = screen(&Dialog::Review {
             key,
             title: "pi wants to connect".into(),
@@ -726,6 +731,19 @@ mod tests {
                 && s.contains("oasis  ·  grape  ·  garlic")
                 && s.contains("y Connect")
                 && s.contains("n Refuse"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn the_keys_list_shows_copying_whole() {
+        let s = screen(&Dialog::Keys);
+        assert!(
+            s.contains("Open (or double-click)")
+                && s.contains("Copy the title or selection")
+                && s.contains("Select; drag text, then c")
+                && s.contains("Back, or clear a selection")
+                && s.contains("Connect a device (Settings)"),
             "{s}"
         );
     }
@@ -765,7 +783,7 @@ mod tests {
 
     #[test]
     fn a_folder_request_asks_where_then_what_may_follow() {
-        let key = RowKey { device: None, id: "q".into() };
+        let key = RowKey { origin: crate::tui::model::Origin::Claude, device: None, id: "q".into() };
         let folder = |step, i| Dialog::Review {
             key: key.clone(),
             title: "studio wants to sync app".into(),

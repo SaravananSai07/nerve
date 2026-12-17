@@ -125,10 +125,13 @@ pub(crate) fn never_dirs(extra: &[PathBuf]) -> Vec<PathBuf> {
     let mut list: Vec<PathBuf> = extra.to_vec();
     if let Some(h) = &home {
         list.extend(
-            [".ssh", ".gnupg", ".aws", ".kube", ".docker", ".config/gcloud", ".netrc"].iter().map(|d| h.join(d)),
+            [".codex", ".ssh", ".gnupg", ".aws", ".kube", ".docker", ".config/gcloud", ".netrc"]
+                .iter()
+                .map(|d| h.join(d)),
         );
     }
     list.extend(crate::detect::claude_roots());
+    list.extend(crate::detect::codex::home());
     list
 }
 
