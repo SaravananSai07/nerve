@@ -51,8 +51,9 @@ it does not start an observer or scan Codex files. With Codex running:
 
 Only the owning server can reliably report approvals, questions and failed
 turns. With a transcript alone, a pending prompt may still show **Working**
-and a failed request may show **Idle**. Check Codex itself before assuming
-an idle task succeeded. A new terminal may not appear until its first turn.
+and a failed request may show **Idle**. Transcript-only sessions do not send
+**Finished** alerts, even on success. Check the result in Codex. A new
+terminal may not appear until its first turn.
 
 If a session is missing, check that both programs run as the same user with
 matching `CODEX_HOME` (default `~/.codex`). Private runtimes need an

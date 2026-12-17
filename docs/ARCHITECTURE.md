@@ -145,6 +145,9 @@ and connected peer must belong to the effective user. Sequential RPCs have
 resumes or controls a thread. `thread/loaded/list` (up to 256 IDs) defines
 membership, not `thread/list`, saved rollouts, SQLite or process age.
 Skip child threads and `thread_title` helpers, not all ephemeral threads.
+Remember confirmed helper IDs on this connection only, bounded by the
+loaded set. Ignore their routine updates. Recheck on close, restart,
+unload or full refresh. Never cache an uncertain or mismatched reply.
 The interactive observer lets a full pass complete under per-request
 limits. Only a connection that published a snapshot and lasted at least
 10 seconds resets reconnect backoff. One-shot discovery has a separate
@@ -154,7 +157,11 @@ threads and reconcile all once a minute. Waiting flags override Working.
 For new or changed idle threads, fetch just the latest turn status (no
 items). Keep interrupted and failed outcomes across unchanged timestamps.
 Retry a transient lookup once and revisit unresolved outcomes at the next
-full reconciliation. Only a turn seen running can trigger a finish alert.
+full reconciliation. A finish alert requires a turn seen running and a
+fresh success confirmation from that owner. The latest explicit turn
+boundary in a writer tail takes precedence over late tool or assistant
+items. `task_complete` means idle, not success, even when other sessions
+in the same snapshot have an online owner.
 On transport loss prefer live writers. Otherwise keep offline rows through
 one reconnect attempt in automatic mode, or until reconnection when pinned.
 Reconnect with backoff up to 60 s. Connection epochs start at one; zero

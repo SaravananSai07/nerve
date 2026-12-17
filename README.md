@@ -98,7 +98,7 @@ visible again.
 
 ## Notifications
 
-A session that asks a question, wants permission or fails notifies every
+A Claude session that asks a question, wants permission or fails notifies every
 device unless you untick it under **Needs you** in Settings. Every
 session's finished turn notifies the devices ticked under **Finished
 turns**, however short the turn. `n` on a session overrides that for the
@@ -106,12 +106,17 @@ session alone: switch it off, or pick other devices. The session you
 have open in nerve, while its terminal has focus, doesn't notify that
 device when it finishes: you are watching it.
 
+Codex notifications are local. For **Finished turns**, nerve must see the
+turn running and the owning server must confirm success. Transcript-only
+sessions can show **Idle** after either success or failure, so they never
+send a **Finished** alert.
+
 The title says what and where (`Question on laptop`, `Finished on
 server`) and the body names the project. On macOS, with
 [`terminal-notifier`](https://github.com/julienXX/terminal-notifier)
 installed, clicking it raises nerve and opens that session, lit up for
-a moment. Until you connect another device, only this device's sessions
-notify; after that, the background agent notifies for every device.
+a moment. When you connect another device, the background agent handles
+Claude notifications across devices. Codex alerts still come from the local TUI.
 
 ```toml
 # ~/.config/nerve/config.toml

@@ -322,7 +322,11 @@ fn read_thread(path: &Path, key: FileKey, previous: Option<&Thread>, title: &mut
             *title = Title::Found;
         }
     }
+    // The latest turn boundary decides. Items can land after a terminal
+    // record, so they only count when the tail holds no boundary at all.
+    // A partial trailing line fails to parse and is skipped.
     let mut activity = None;
+    let mut items = false;
     for e in events(&buf).rev() {
         if activity.is_none() {
             activity = match e["type"].as_str() {
@@ -331,7 +335,11 @@ fn read_thread(path: &Path, key: FileKey, previous: Option<&Thread>, title: &mut
                 Some("task_started" | "turn_started" | "user_message") => {
                     Some((Activity::Working, e["started_at"].as_u64()))
                 }
-                Some("item_completed") => Some((Activity::Working, None)),
+                Some("item_completed") if e["item"]["type"] == "UserMessage" => Some((Activity::Working, None)),
+                Some("item_completed") => {
+                    items = true;
+                    None
+                }
                 _ => None,
             };
         }
@@ -342,13 +350,15 @@ fn read_thread(path: &Path, key: FileKey, previous: Option<&Thread>, title: &mut
             break;
         }
     }
-    if let Some((activity, at)) = activity {
+    if let Some((activity, at)) = activity.or(items.then_some((Activity::Working, None))) {
         if activity != t.activity || previous.is_none() {
             t.since = at.unwrap_or(updated);
         }
         t.activity = activity;
-        t.completed = activity == Activity::Idle;
     }
+    // Codex persists task_complete for failed turns too (e.g. HTTP 400).
+    // Only a verified owner may report a successful completion.
+    t.completed = false;
     Some(t)
 }
 
@@ -432,7 +442,7 @@ mod tests {
             r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#, "\n",
         ).as_bytes()).unwrap();
         let s = monitor.update(&live, Some("example")).unwrap();
-        assert!(s.threads[0].completed);
+        assert_eq!((s.threads[0].activity, s.threads[0].completed), (Activity::Idle, false));
         assert_eq!(s.transcript("example").unwrap(), [Said::You("Hello".into()), Said::Assistant("Hi".into())]);
         let mut owner = s.clone();
         owner.threads = snapshot.threads;
@@ -576,5 +586,35 @@ mod tests {
         ] {
             assert!(read(ok).is_some());
         }
+    }
+
+    #[test]
+    fn terminal_records_survive_late_items_and_never_claim_success() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rollout-time-example.jsonl");
+        let mut f = File::create(&path).unwrap();
+        writeln!(f, "{}", json!({"type":"session_meta","payload":{"id":"example","cwd":"/work"}})).unwrap();
+        let ev = |p: Value| format!("{}\n", json!({"type":"event_msg","payload":p}));
+        let item = |kind: &str| ev(json!({"type":"item_completed","item":{"type":kind,"content":[]}}));
+        let mut t = None;
+        let mut step = |f: &mut File, add: String| {
+            f.write_all(add.as_bytes()).unwrap();
+            let next = read_thread(&path, FileKey::of(&path).unwrap(), t.as_ref(), &mut Title::Found).unwrap();
+            assert!(!next.completed);
+            t = Some(next.clone());
+            next.activity
+        };
+        // Only items in the tail: fall back to Working.
+        assert_eq!(step(&mut f, item("CommandExecution")), Activity::Working);
+        // A failed turn persists task_complete too: idle, not a success.
+        let done = ev(json!({"type":"task_complete"})) + &item("AgentMessage") + &item("CommandExecution");
+        assert_eq!(step(&mut f, done), Activity::Idle);
+        assert_eq!(step(&mut f, r#"{"type":"event_msg","payload":{"type":"task_st"#.into()), Activity::Idle);
+        assert_eq!(step(&mut f, "\n".to_owned() + &item("UserMessage")), Activity::Working);
+        assert_eq!(step(&mut f, ev(json!({"type":"turn_aborted"})) + &item("AgentMessage")), Activity::Interrupted);
+        assert_eq!(step(&mut f, ev(json!({"type":"user_message","message":"Again"}))), Activity::Working);
+        assert_eq!(step(&mut f, ev(json!({"type":"task_complete"}))), Activity::Idle);
+        assert_eq!(step(&mut f, ev(json!({"type":"task_started"})) + &item("AgentMessage")), Activity::Working);
     }
 }

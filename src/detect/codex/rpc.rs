@@ -26,6 +26,9 @@ pub(super) struct Client {
     /// Loaded IDs whose idle outcome is still unknown, and whether a turn was
     /// seen running. Pruned to the roster on every reconciliation.
     pub(super) unsettled: BTreeMap<String, bool>,
+    /// Loaded IDs confirmed as internal helpers on this connection. Pruned
+    /// to the live set, so bounded by MAX_THREADS; cleared on full refresh.
+    pub(super) hidden: BTreeSet<String>,
     /// JSON-RPC error code of the last call, if it failed on the server.
     pub(super) error: Option<i64>,
 }
@@ -50,6 +53,7 @@ impl Client {
                 seq: 0,
                 dirty: BTreeSet::new(),
                 unsettled: BTreeMap::new(),
+                hidden: BTreeSet::new(),
                 error: None,
             })
         })
@@ -98,6 +102,13 @@ impl Client {
         ) {
             let p = &msg["params"];
             if let Some(key) = id(&p["threadId"]).or_else(|| id(&p["thread"]["id"])) {
+                // A known helper's status, name or turn noise changes nothing.
+                // Starting, closing or unloading could reopen the ID: recheck.
+                let reopen = matches!(method, "thread/started" | "thread/closed") || p["status"]["type"] == "notLoaded";
+                if !reopen && self.hidden.contains(&key) {
+                    return Ok(None);
+                }
+                self.hidden.remove(&key);
                 if self.dirty.len() < super::MAX_THREADS {
                     self.dirty.insert(key);
                 }

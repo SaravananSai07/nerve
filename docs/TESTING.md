@@ -223,6 +223,14 @@ For a manual run, follow [Local Codex sessions](DEPLOYMENT.md#local-codex-sessio
    130 ms. Expect the interactive list to populate on one connection even
    though the complete refresh takes over 12 seconds. Count connections,
    not just the final rows; one-shot commands have a shorter total limit.
+9. With **Finished turns** enabled and the chat closed, observe a running
+   turn, then complete it. Expect one alert for a confirmed owner success,
+   none for a failure or for a transcript-only session. A late assistant or
+   tool event must not restart a completed or interrupted turn.
+10. Count `thread/read` calls for a loaded `thread_title` helper. During
+    incremental updates to a user thread, expect no repeat helper reads
+    before the next full refresh. Close the helper and reuse its ID for a
+    user thread: the new conversation should appear.
 
 ## 5. Selecting and copying in Sessions
 

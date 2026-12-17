@@ -472,9 +472,10 @@ impl App {
             return None;
         }
         let prev = self.observed.threads.iter().find(|p| p.id == t.id)?;
-        // An owner may confirm a finish only after an earlier status lookup
-        // failed and already put the runtime in Idle. Never replay it.
-        let confirmed = epoch != 0 && t.completed && !prev.completed;
+        // Only an owner (epoch != 0) confirms a finish, possibly after an
+        // earlier status lookup failed and already put the runtime in Idle.
+        // A writer row, an empty epoch or a flag already seen never does.
+        let confirmed = epoch != 0 && t.activity == Activity::Idle && t.completed && !prev.completed;
         if prev.activity == t.activity && !confirmed {
             return None;
         }
@@ -484,7 +485,7 @@ impl App {
             Activity::Permission if prefs.attention_on(&self.me) => Some(Alert::Permission),
             Activity::Question if prefs.attention_on(&self.me) => Some(Alert::Question),
             Activity::Failed if prefs.attention_on(&self.me) => Some(Alert::Failed),
-            Activity::Idle if t.completed && notify::tell_finished(&prefs.finished, &self.me, open) => {
+            Activity::Idle if confirmed && notify::tell_finished(&prefs.finished, &self.me, open) => {
                 Some(Alert::Finished)
             }
             _ => None,
@@ -1066,31 +1067,52 @@ mod app_tests {
         assert_eq!(app.notice(now), None, "other page");
     }
 
+    // Calls codex_alert only: nothing reaches the OS notifier.
     #[test]
-    fn delayed_codex_completion_alerts_once_and_never_on_reconnect() {
-        use codex::Activity;
+    fn codex_finished_needs_a_fresh_owner_completion() {
+        use codex::Activity::{self, *};
         let mut app = App::for_test(Bridge::NoOp, vec![]);
         app.book.prefs.finished.insert(app.me.clone());
-        let mut row = codex::Thread {
-            id: Sanitised::new("turn"),
+        let t = |activity: Activity, completed: bool| codex::Thread {
+            id: Sanitised::new("t1"),
             name: Sanitised::new("Build"),
             cwd: Sanitised::default(),
             model: None,
             branch: None,
-            activity: Activity::Working,
+            activity,
             since: 0,
-            completed: false,
+            completed,
         };
-        app.observed.epoch = 1;
-        app.observed.threads = vec![row.clone()].into();
-        row.activity = Activity::Idle;
-        assert_eq!(app.codex_alert(&row, 1), None);
-        app.observed.threads = vec![row.clone()].into();
-        row.completed = true;
-        assert_eq!(app.codex_alert(&row, 2), None);
-        assert_eq!(app.codex_alert(&row, 1), Some(Alert::Finished));
-        app.observed.threads = vec![row.clone()].into();
-        assert_eq!(app.codex_alert(&row, 1), None);
+        let seen = |app: &mut App, epoch: u64, prev: codex::Thread| {
+            app.observed.epoch = epoch;
+            app.observed.threads = vec![prev].into();
+        };
+        // Epoch 0 is writers only: never a finish, even with a stray flag.
+        seen(&mut app, 0, t(Working, false));
+        assert_eq!(app.codex_alert(&t(Idle, true), 0), None, "standalone writer");
+        assert_eq!(app.codex_alert(&t(Idle, false), 0), None);
+        // A reconnect starts a new epoch: nothing is news.
+        assert_eq!(app.codex_alert(&t(Idle, true), 1), None, "reconnect");
+        // A genuine owner finish, once.
+        seen(&mut app, 1, t(Working, false));
+        assert_eq!(app.codex_alert(&t(Idle, true), 1), Some(Alert::Finished));
+        assert_eq!(app.codex_alert(&t(Question, false), 1), Some(Alert::Question));
+        assert_eq!(app.codex_alert(&t(Failed, false), 1), Some(Alert::Failed));
+        seen(&mut app, 1, t(Idle, true));
+        assert_eq!(app.codex_alert(&t(Idle, true), 1), None, "changed flag fires once");
+        // An earlier lookup reported Idle without a result. Only the
+        // confirmation that follows is news, and only in this epoch.
+        seen(&mut app, 1, t(Idle, false));
+        assert_eq!(app.codex_alert(&t(Idle, true), 2), None);
+        assert_eq!(app.codex_alert(&t(Idle, true), 1), Some(Alert::Finished));
+        // A flag carried from before is a replay, even as activity moves.
+        seen(&mut app, 1, t(Working, true));
+        assert_eq!(app.codex_alert(&t(Idle, true), 1), None, "replayed flag");
+        // Historical idle, and a thread first seen idle, stay quiet.
+        seen(&mut app, 1, t(Idle, false));
+        assert_eq!(app.codex_alert(&t(Idle, false), 1), None, "historical idle");
+        app.observed.threads = Vec::new().into();
+        assert_eq!(app.codex_alert(&t(Idle, true), 1), None, "first seen");
     }
 
     #[test]

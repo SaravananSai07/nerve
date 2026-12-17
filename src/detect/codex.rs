@@ -129,18 +129,20 @@ fn field(v: &Value, limit: usize) -> Option<Sanitised> {
     (!line.is_empty()).then(|| text(line, limit))
 }
 
-fn metadata(t: &Value, expected: &str) -> Option<Thread> {
-    // An internal helper is not another conversation in the user's inbox.
-    // Codex 0.178 runs its title generator as a top-level ephemeral thread
-    // that looks like a CLI one; only its exact threadSource tells it apart.
+/// An internal helper is not another conversation in the user's inbox.
+/// Codex 0.178 runs its title generator as a top-level ephemeral thread
+/// that looks like a CLI one; only its exact threadSource tells it apart.
+fn helper(t: &Value) -> bool {
     let origin = &t["threadSource"];
-    if t["id"] != expected
-        || t["source"].get("subAgent").is_some()
+    t["source"].get("subAgent").is_some()
         || t["source"].get("subagent").is_some()
         || !t["parentThreadId"].is_null()
         || origin == "subagent"
         || origin == "thread_title"
-    {
+}
+
+fn metadata(t: &Value, expected: &str) -> Option<Thread> {
+    if t["id"] != expected || helper(t) {
         return None;
     }
     let status = &t["status"];
@@ -200,6 +202,9 @@ async fn settle(c: &mut Client, key: &str) -> Result<Option<(Activity, bool)>> {
 /// IDs between full reconciliations. A closed thread can race thread/read.
 async fn reconcile(c: &mut Client, old: &Roster, full: bool) -> Result<Roster> {
     let dirty = std::mem::take(&mut c.dirty);
+    if full {
+        c.hidden.clear();
+    }
     let mut loaded = BTreeSet::new();
     let mut cursor = None;
     for _ in 0..16 {
@@ -214,7 +219,13 @@ async fn reconcile(c: &mut Client, old: &Roster, full: bool) -> Result<Roster> {
     }
     let active = |a: Activity| matches!(a, Activity::Working | Activity::Question | Activity::Permission);
     let mut next = Roster::new();
+    // A confirmed helper is not re-read until it leaves the live set, closes
+    // or starts again, or the next full reconciliation rechecks it.
+    c.hidden.retain(|k| loaded.contains(k));
     for key in loaded {
+        if c.hidden.contains(&key) {
+            continue;
+        }
         let prev = old.get(&key);
         if let Some(t) = prev.filter(|_| !full && !dirty.contains(&key)) {
             next.insert(key, t.clone());
@@ -227,7 +238,18 @@ async fn reconcile(c: &mut Client, old: &Roster, full: bool) -> Result<Roster> {
             }
             continue;
         };
-        let Some(mut t) = metadata(&data["thread"], &key) else { continue };
+        let Some(mut t) = metadata(&data["thread"], &key) else {
+            // Cache only a live helper with this exact ID, never notLoaded,
+            // an unknown status or a mismatched reply: those are read again.
+            let v = &data["thread"];
+            let live = matches!(v["status"]["type"].as_str(), Some("active" | "idle" | "systemError"));
+            // A close or restart can arrive while thread/read is in flight.
+            // At capacity a restart might have been dropped, so recheck too.
+            if v["id"] == key && live && helper(v) && c.dirty.len() < MAX_THREADS && !c.dirty.contains(&key) {
+                c.hidden.insert(key);
+            }
+            continue;
+        };
         let stamp = data["thread"]["updatedAt"].as_u64();
         let retry = c.unsettled.get(&key).copied();
         let was_active = prev.is_some_and(|p| active(p.activity)) || retry == Some(true);
@@ -1083,7 +1105,7 @@ mod tests {
         (monitor.observer, monitor.owner) = (None, Snapshot::default());
         let dropped = monitor.update(&table, None);
         assert!(dropped.is_none_or(|d| d.epoch != s.epoch));
-        // Writer-only output keeps its epoch: ordinary turns still alert.
+        // Repeated writer-only snapshots keep their non-notifying epoch.
         let epoch = monitor.sent.epoch;
         assert!(monitor.update(&table, None).is_none());
         assert_eq!(monitor.sent.epoch, epoch);
@@ -1245,5 +1267,111 @@ mod tests {
         assert!(metadata(&fork, "a").is_some());
         let sub = json!({"id":"a","source":{"subagent":"review"},"status":{"type":"active"}});
         assert!(metadata(&sub, "a").is_none());
+    }
+
+    // A confirmed helper is read once, even through its own noise, until it
+    // leaves the live set, closes or a full refresh. Failed, notLoaded,
+    // unknown-status and mismatched reads are retried every time.
+    #[tokio::test]
+    async fn confirmed_helpers_are_not_reread_until_revalidated() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("owner.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = async {
+            let mut ws = accept_async(listener.accept().await.unwrap().0).await.unwrap();
+            macro_rules! send {
+                ($msg:expr) => {
+                    ws.send(Message::text($msg.to_string())).await.unwrap()
+                };
+            }
+            macro_rules! answer {
+                ($method:literal, $key:expr, $kind:literal, $body:expr) => {{
+                    let frame = ws.next().await.unwrap().unwrap();
+                    let msg: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    assert_eq!((msg["method"].as_str(), msg["params"]["threadId"].as_str()), (Some($method), $key));
+                    let mut reply = json!({"id":msg["id"]});
+                    reply[$kind] = $body;
+                    send!(reply);
+                }};
+            }
+            let user = |id: &str| json!({"thread":{"id":id,"threadSource":"user","status":{"type":"active"}}});
+            let title =
+                |id: &str, kind: &str| json!({"thread":{"id":id,"threadSource":"thread_title","status":{"type":kind}}});
+            let all = json!({"data":["a","e","h","n","u","w"]});
+            let busy = json!({"code":-32000,"message":"busy"});
+            let note =
+                |method: &str, id: &str| json!({"method":method,"params":{"threadId":id,"status":{"type":"active"}}});
+            answer!("initialize", None, "result", json!({}));
+            ws.next().await.unwrap().unwrap();
+            for first in [true, false] {
+                answer!("thread/loaded/list", None, "result", all.clone());
+                answer!("thread/read", Some("a"), "result", user("a"));
+                answer!("thread/read", Some("e"), "error", busy.clone());
+                if first {
+                    answer!("thread/read", Some("h"), "result", title("h", "idle"));
+                }
+                answer!("thread/read", Some("n"), "result", title("n", "notLoaded"));
+                answer!("thread/read", Some("u"), "result", title("u", "paused"));
+                answer!("thread/read", Some("w"), "result", title("x", "idle"));
+                if first {
+                    for (method, id) in [
+                        ("thread/status/changed", "h"),
+                        ("thread/name/updated", "h"),
+                        ("turn/completed", "h"),
+                        ("thread/status/changed", "a"),
+                    ] {
+                        send!(note(method, id));
+                    }
+                }
+            }
+            // Unloaded, then the same ID reopened as a user thread.
+            answer!("thread/loaded/list", None, "result", json!({"data":["a"]}));
+            answer!("thread/loaded/list", None, "result", json!({"data":["a","h"]}));
+            answer!("thread/read", Some("h"), "result", user("h"));
+            // Full refresh rechecks every ID; a close invalidates the cache.
+            answer!("thread/loaded/list", None, "result", json!({"data":["a","h"]}));
+            answer!("thread/read", Some("a"), "result", user("a"));
+            answer!("thread/read", Some("h"), "result", title("h", "idle"));
+            send!(json!({"method":"thread/closed","params":{"threadId":"h"}}));
+            answer!("thread/loaded/list", None, "result", json!({"data":["a","h"]}));
+            // A restart interleaved with a reply for the old helper must win,
+            // even if other notifications have filled the invalidation set.
+            for i in 0..MAX_THREADS {
+                send!(note("thread/status/changed", &format!("other-{i}")));
+            }
+            send!(json!({"method":"thread/started","params":{"thread":{"id":"h"}}}));
+            answer!("thread/read", Some("h"), "result", title("h", "idle"));
+            answer!("thread/loaded/list", None, "result", json!({"data":["a","h"]}));
+            answer!("thread/read", Some("h"), "result", user("h"));
+            assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))), "no extra requests");
+        };
+        let client = async {
+            let mut c = Client::connect(&path).await.unwrap();
+            let ids = |r: &Roster| r.keys().cloned().collect::<Vec<_>>();
+            let r = reconcile(&mut c, &Roster::new(), true).await.unwrap();
+            assert_eq!(ids(&r), ["a"]);
+            assert_eq!(c.hidden.iter().collect::<Vec<_>>(), ["h"]);
+            for _ in 0..4 {
+                assert!(c.receive().await.unwrap().is_none());
+            }
+            assert_eq!(c.dirty.iter().collect::<Vec<_>>(), ["a"], "a known helper's noise is ignored");
+            let r = reconcile(&mut c, &r, false).await.unwrap();
+            assert_eq!(c.hidden.iter().collect::<Vec<_>>(), ["h"]);
+            let r = reconcile(&mut c, &r, false).await.unwrap();
+            assert!(c.hidden.is_empty(), "pruned once unloaded");
+            let r = reconcile(&mut c, &r, false).await.unwrap();
+            assert_eq!(ids(&r), ["a", "h"], "a reused ID reappears");
+            let r = reconcile(&mut c, &r, true).await.unwrap();
+            assert_eq!((ids(&r), c.hidden.len()), (vec!["a".to_owned()], 1));
+            assert!(c.receive().await.unwrap().is_none());
+            assert!(c.hidden.is_empty() && c.dirty.contains("h"));
+            let r = reconcile(&mut c, &r, false).await.unwrap();
+            assert!(c.hidden.is_empty() && !c.dirty.contains("h"));
+            assert_eq!(c.dirty.len(), MAX_THREADS);
+            let r = reconcile(&mut c, &r, false).await.unwrap();
+            assert_eq!(ids(&r), ["a", "h"]);
+            drop(c);
+        };
+        timeout(Duration::from_secs(5), async { tokio::join!(server, client) }).await.unwrap();
     }
 }
