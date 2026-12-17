@@ -2,7 +2,8 @@
 
 A TUI for watching, answering and steering Claude Code sessions across
 terminal tabs, tmux panes and your other devices. Local [Codex conversations](#codex)
-appear automatically in the same list (read-only).
+appear automatically in the same list. Reply, steer and interrupt when the
+local Codex server supports it.
 
 ## What it does
 
@@ -41,10 +42,28 @@ The agent labels distinguish Claude and Codex. Press `g` to switch from
 **Priority** to **Agent** or **Project**. Needs you stays above all three.
 `f` filters the list independently; `!` reveals hidden sessions. Open a
 Codex thread to read recent prompts, progress, replies and tool summaries.
-Answer requests and run commands in Codex itself. Codex sessions and
-notifications stay local; no prompt sending, approvals, stop, hand-off,
-remote viewing or cost estimates. Confirmed changes can notify this device
-while nerve is running, not on initial connection or reconnect.
+When Codex provides the details, commands show what was read, searched or
+edited, whether they are running, and the exit code on failure.
+
+When you see **`t` Terminal**, press `t` to switch to the standalone
+Codex CLI in the same tmux session or in Ghostty on macOS. Nerve checks the
+live writer and foreground terminal again before switching. A shared Codex
+server can report a conversation without identifying the tab, so nerve
+won't guess by folder or title.
+
+When **`r` Reply** appears, write to that conversation without switching
+terminals. **`r` Steer** adds an instruction to a running turn. `Enter` sends,
+`Ctrl+Y` copies a draft and `Esc` cancels. **`x` Interrupt** followed by `y` interrupts only the current
+turn, not the Codex process. A reply can run in the background even after
+the original terminal closes. If work starts at the instant you send a
+reply, Codex can add it to that work instead of starting a separate turn.
+
+Answer questions and permissions in Codex itself. Standalone writers,
+pinned servers and sessions without verified direct input stay read-only.
+Nerve never syncs Codex conversations or notifications to other devices;
+there is no hand-off, remote viewing or cost estimate. Confirmed changes
+can notify this device while nerve is running, not on initial connection
+or reconnect.
 
 ## Keybindings
 
@@ -67,15 +86,15 @@ shortcuts. It never changes your tmux settings.
 | `j/k` `↑/↓` | Move between sessions (the cursor stays on its session when the list reorders) |
 | `Enter` `l` `→` | Open the session's panel: beside the list at 110 columns or wider, full screen below that |
 | `h` `←` `Esc` | Close the panel |
-| `PgUp` `PgDn` `Home` `End` | Scroll the transcript. The mouse wheel scrolls it under the pointer and moves through the list beside it. Hold Shift (Option in some terminals) to use the terminal’s own selection |
-| `1`–`9` | Answer the question or permission prompt under the cursor |
+| `PgUp` `PgDn` `Home` `End` | Scroll the transcript. A notice above the shortcuts flags new messages while you’re scrolled up; `End` follows the latest messages again. The mouse wheel scrolls it under the pointer and moves through the list beside it. Hold Shift (Option in some terminals) to use the terminal’s own selection |
+| `1`–`9` | Answer a Claude question or permission prompt |
 | `y` `n` | Allow or refuse the request under the cursor (`Enter` reviews it first) |
-| `i` | Write a prompt to the session (`Enter` sends, or queues it while a turn runs; `⌥Enter` starts a new line) |
+| `i` | Write a Claude prompt (`Enter` sends or queues it; `⌥Enter` starts a new line). On Codex, same as `r` |
 | `n` | Who hears when this session finishes: tick other devices, or none to switch it off. Ticking the same devices as Settings follows Settings again |
 | `p` | Keep the session, or its whole folder, private to this device |
-| `t` | Jump to its terminal tab, the Claude app, or `claude attach` for a background job (a tmux split, else copied to the clipboard) |
-| `x` | Stop it: SIGTERM for a terminal session, `claude stop` for a background job (`y` confirms, any other key cancels) |
-| `r` | Rename the session |
+| `t` | Jump to a verified Codex terminal, a Claude terminal tab, the Claude app, or `claude attach` for a background job (a tmux split, else copied to the clipboard) |
+| `x` | Interrupt a Codex turn (`y` confirms). Stop Claude: SIGTERM for a terminal session, `claude stop` for a background job (`y` confirms, any other key cancels) |
+| `r` | Reply or steer on Codex; rename a Claude session |
 | `P` | Capture its terminal screen into the panel (Ghostty, tmux) |
 | `H` | Hand it to another device |
 | `s` | Start a session on any device: pick the device, a folder there and the prompt |

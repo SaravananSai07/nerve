@@ -5,14 +5,48 @@
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyModifiers};
+use tokio::sync::oneshot;
 
 use super::{App, Confirm};
 use crate::detect::claude;
+use crate::detect::codex::{self, Command, Outcome, Target};
 use crate::platform::SessionTarget;
 use crate::state::session::{SessionKind, SessionState};
 use crate::tui::dialog::Dialog;
 use crate::tui::editor::{Edit, Editor};
 use crate::tui::model::{Band, Origin, RowKey, Status};
+use crate::tui::Footer;
+
+/// A reply or interrupt bound to one Codex session and one connection.
+/// `target` without `wait` is ready; with it, a write is on its way.
+pub(super) struct Codex {
+    key: RowKey,
+    controls: codex::Controls,
+    /// An interrupt, confirmed with y, rather than a reply.
+    stop: bool,
+    target: Option<Target>,
+    wait: Option<oneshot::Receiver<Outcome>>,
+    queued: Instant,
+    /// Why the last attempt didn't go through; the draft stays.
+    note: Option<&'static str>,
+}
+
+impl Codex {
+    pub(super) fn key(&self) -> &RowKey {
+        &self.key
+    }
+
+    fn available(&self, snapshot: &codex::Snapshot) -> bool {
+        snapshot.controls(&self.key.id) == Some(&self.controls)
+    }
+
+    pub(super) fn waiting(&self) -> bool {
+        self.wait.is_some()
+    }
+}
+
+const IDLE_HINT: &str = "Reply · Can run in the background or join new work";
+const STEER_HINT: &str = "Steer · Adds to the current turn";
 
 /// Lines one wheel notch scrolls the transcript.
 pub(super) const WHEEL: usize = 3;
@@ -59,8 +93,15 @@ impl App {
                 _ => {}
             }
         }
+        if matches!(code, KeyCode::Char('r' | 'i' | 'x'))
+            && self
+                .cur_row()
+                .is_some_and(|r| r.key.origin == Origin::Codex && self.observed.controls(&r.key.id).is_some())
+        {
+            return self.codex_start(code == KeyCode::Char('x'));
+        }
         if self.cur_row().is_some_and(|r| r.key.origin != Origin::Claude)
-            && matches!(code, KeyCode::Char('1'..='9' | 'i' | 'n' | 'p' | 't' | 'x' | 'r' | 'P' | 'H'))
+            && matches!(code, KeyCode::Char('1'..='9' | 'i' | 'n' | 'p' | 'x' | 'r' | 'P' | 'H'))
         {
             return self.say("Read-only here. Continue in the original session.");
         }
@@ -190,6 +231,9 @@ impl App {
     }
 
     pub(super) fn compose_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        if self.ui.codex.is_some() {
+            return self.codex_key(code, mods);
+        }
         let Some(editor) = self.ui.compose.as_mut() else { return };
         match code {
             KeyCode::Esc => self.ui.compose = None,
@@ -203,6 +247,189 @@ impl App {
                 }
             }
         }
+    }
+
+    /// r, i or x on a Codex session this connection may act on: check its
+    /// turn first, holding this connection for everything that follows.
+    fn codex_start(&mut self, stop: bool) {
+        let Some(row) = self.cur_row() else { return };
+        let (key, working) = (row.key.clone(), row.status == Status::Working);
+        if stop && !working {
+            return self.say("Not working now. Nothing to interrupt.");
+        }
+        let Some(controls) = self.observed.controls(&key.id).cloned() else { return };
+        let Some(rx) = controls.request(Command::Prepare { id: key.id.clone(), working }) else {
+            return self.say("Codex is busy. Try again.");
+        };
+        self.ui.codex =
+            Some(Codex { key, controls, stop, target: None, wait: Some(rx), queued: Instant::now(), note: None });
+        self.ui.toast = None;
+        self.ui.codex_notice = None;
+        self.ui.open = true;
+        if !stop {
+            self.ui.compose = Some(Editor::new(COMPOSE_MAX));
+        }
+    }
+
+    fn codex_ask(&mut self, cmd: Command) {
+        let Some(c) = self.ui.codex.as_mut() else { return };
+        if self.ui.cur.as_ref() != Some(&c.key) || !c.available(&self.observed) {
+            return self.say("Codex connection or input changed. Nothing sent.");
+        }
+        match c.controls.request(cmd) {
+            Some(rx) => (c.wait, c.queued, c.note) = (Some(rx), Instant::now(), None),
+            None => self.say("Codex is busy. Nothing sent. Try again."),
+        }
+    }
+
+    /// A send or interrupt is on its way: nothing changes until it answers.
+    pub(super) fn codex_writing(&self) -> bool {
+        self.ui.codex.as_ref().is_some_and(|c| c.wait.is_some() && c.target.is_some())
+    }
+
+    /// The session or connection went away under the box.
+    pub(super) fn drop_codex(&mut self) {
+        let writing = self.codex_writing();
+        if self.ui.codex.take().is_some() && writing {
+            self.say("Left before Codex answered. Check the session.");
+        }
+    }
+
+    fn codex_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        let Some(c) = &self.ui.codex else { return };
+        let waiting = c.waiting();
+        if waiting && c.target.is_some() {
+            return;
+        }
+        if c.stop {
+            if !c.available(&self.observed) {
+                self.ui.codex = None;
+                return self.say("Codex changed. Interrupt cancelled.");
+            }
+            match (c.target.clone(), code) {
+                (Some(t), KeyCode::Char('y' | 'Y')) => self.codex_ask(Command::Interrupt(t)),
+                // Still checking: only Esc leaves.
+                (None, k) if k != KeyCode::Esc => {}
+                _ => self.ui.codex = None,
+            }
+            return;
+        }
+        if code == KeyCode::Esc {
+            self.ui.codex = None;
+            self.ui.compose = None;
+            return;
+        }
+        let Some(editor) = self.ui.compose.as_mut() else { return };
+        if code == KeyCode::Char('y') && mods.contains(KeyModifiers::CONTROL) {
+            let draft = editor.text().to_owned();
+            return self.copy_text(draft, "Draft");
+        }
+        if editor.key(code, mods) != Edit::Submit || editor.text().trim().is_empty() {
+            return;
+        }
+        match &c.target {
+            _ if waiting => self.say("Still checking Codex. Send once it's ready."),
+            Some(t) => {
+                let cmd = Command::Send(t.clone(), editor.text().to_owned());
+                self.codex_ask(cmd);
+            }
+            // After a failure, ↵ only checks again; sending takes another ↵.
+            None => {
+                let working = self.row(&c.key).is_some_and(|r| r.status == Status::Working);
+                self.codex_ask(Command::Prepare { id: c.key.id.clone(), working });
+            }
+        }
+    }
+
+    /// Take Codex's answer, if it came. Runs every pass.
+    pub(super) fn poll_codex(&mut self) -> bool {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let Some(c) = self.ui.codex.as_mut() else { return false };
+        let Some(rx) = c.wait.as_mut() else { return false };
+        let outcome = match rx.try_recv() {
+            // A long roster refresh can delay a queued request. Drop the
+            // receiver rather than freezing the editor indefinitely.
+            Err(TryRecvError::Empty) if c.queued.elapsed().as_secs() < 15 => return false,
+            Err(TryRecvError::Empty) => Outcome::Unknown,
+            Ok(o) => o,
+            Err(TryRecvError::Closed) => Outcome::Unknown,
+        };
+        let Some(mut c) = self.ui.codex.take() else { return false };
+        c.wait = None;
+        let (done, msg) = match (outcome, c.target.take()) {
+            (Outcome::Ready(t), None) if t.id == c.key.id && (t.working || !c.stop) => {
+                c.target = Some(t);
+                self.ui.codex = Some(c);
+                return true;
+            }
+            (Outcome::Sent, Some(t)) if !c.stop => {
+                (true, if t.working { "Steer accepted · May appear when the turn ends" } else { "Sent." })
+            }
+            (Outcome::Interrupted, Some(_)) if c.stop => (true, "Interrupted."),
+            (_, None) if c.stop => (true, "Couldn't verify the turn. No interrupt sent."),
+            (_, None) => {
+                c.note = Some("Not ready · Draft kept · ↵ checks again");
+                (false, "Couldn't verify the turn. Nothing sent.")
+            }
+            (Outcome::Refused, _) if c.stop => (true, "Turn changed or interrupt refused."),
+            (Outcome::Refused, _) => {
+                c.note = Some("Not sent · Draft kept · ↵ checks again");
+                (false, "Not sent. Check the turn before trying again.")
+            }
+            _ if c.stop => (true, "No clear answer from Codex. Check whether it stopped."),
+            _ => {
+                c.note = Some("No clear answer · Check before resending · ↵ checks again");
+                (false, "No clear answer from Codex. Draft kept.")
+            }
+        };
+        if done {
+            self.ui.compose = None;
+        } else {
+            self.ui.codex = Some(c);
+        }
+        self.ui.toast = None;
+        self.ui.codex_notice = Some((msg, Instant::now() + super::TOAST));
+        true
+    }
+
+    /// The Codex panel's line about replying, or None where it is read-only.
+    pub(super) fn codex_hint(&self) -> Option<&'static str> {
+        let row = self.cur_row().filter(|r| r.key.origin == Origin::Codex)?;
+        let Some(c) = self.ui.codex.as_ref().filter(|c| c.key == row.key) else {
+            self.observed.controls(&row.key.id)?;
+            return Some(if row.status == Status::Working { STEER_HINT } else { IDLE_HINT });
+        };
+        Some(match (&c.target, c.wait.is_some()) {
+            (Some(_), true) if c.stop => "Interrupting…",
+            (Some(_), true) => "Sending…",
+            _ if !c.available(&self.observed) && c.stop => "Turn unavailable · Esc cancels",
+            _ if !c.available(&self.observed) => "Input unavailable · Ctrl+Y copies draft · Esc closes",
+            (None, true) if c.stop => "Checking the current turn…",
+            (None, true) => "Checking Codex · Type now, send once ready",
+            (Some(_), false) if c.stop => "Interrupt the current turn? y confirms",
+            (Some(t), false) => {
+                if t.working {
+                    STEER_HINT
+                } else {
+                    IDLE_HINT
+                }
+            }
+            (None, false) => c.note.unwrap_or("Not ready · ↵ checks again"),
+        })
+    }
+
+    /// The y question once an interrupt's turn is known.
+    pub(super) fn codex_confirm(&self) -> Option<Footer> {
+        let c = self
+            .ui
+            .codex
+            .as_ref()
+            .filter(|c| c.stop && c.target.is_some() && c.wait.is_none() && c.available(&self.observed))?;
+        let name = self.row(&c.key).map_or("this session", |r| r.title.as_str());
+        Some(Footer::Confirm {
+            text: format!("Interrupt {name}?"),
+            hints: vec![("y", "Interrupt".into()), ("Any other key", "Cancel".into())],
+        })
     }
 
     /// Scroll the open panel up (positive) or down; the panel clamps it.
@@ -287,10 +514,37 @@ impl App {
         }
     }
 
-    pub(super) fn jump(&mut self) {
+    fn jump(&mut self) {
         let Some(row) = self.cur_row() else { return };
         if let Some(dev) = &row.key.device {
             return self.say(format!("Runs on {dev}, so its terminal is there."));
+        }
+        // Dispatch by origin *before* looking up the ID: Claude and Codex
+        // sessions can have the same ID and must never share a target.
+        match row.key.origin {
+            Origin::Request => return,
+            Origin::Codex => {
+                if !self.observed.online {
+                    return self.say("Codex is offline. Reconnect before jumping.");
+                }
+                let id = row.key.id.clone();
+                let Some(target) = self.observed.terminals.get(&id).cloned() else {
+                    return self.say("No verified terminal for this session. Continue in Codex.");
+                };
+                let Some(focus) = self.bridge.codex_focus() else {
+                    return self.say("Start nerve inside tmux or Ghostty to jump to Codex.");
+                };
+                return self.run_action("Checking the Codex terminal…".into(), move || {
+                    let Some((tty, pid)) = target.verify(&id) else {
+                        return "Can't verify the foreground Codex session. No terminal selected.".into();
+                    };
+                    match focus(tty, pid) {
+                        Ok(()) => "Switched to Codex.".into(),
+                        Err(_) => "No matching Codex terminal in this tmux session or Ghostty.".into(),
+                    }
+                });
+            }
+            Origin::Claude => {}
         }
         let Some(session) = self.registry.get(&row.key.id) else { return };
         match session.kind {
@@ -430,6 +684,18 @@ impl App {
     /// The footer's hints on the Sessions page.
     pub(super) fn sessions_hints(&self) -> Vec<(&'static str, String)> {
         let h = |k: &'static str, v: &str| (k, v.to_string());
+        if let Some(c) = &self.ui.codex {
+            return match (&c.target, c.wait.is_some()) {
+                (Some(_), true) => Vec::new(),
+                _ if c.stop => vec![h("Esc", "Cancel")],
+                _ if !c.available(&self.observed) => vec![h("Ctrl+Y", "Copy draft"), h("Esc", "Close")],
+                (Some(t), false) => {
+                    vec![h("↵", if t.working { "Steer" } else { "Send" }), h("⌥↵", "New line"), h("Esc", "Cancel")]
+                }
+                (None, true) => vec![h("⌥↵", "New line"), h("Esc", "Cancel")],
+                (None, false) => vec![h("↵", "Check again"), h("Esc", "Cancel")],
+            };
+        }
         if self.ui.compose.is_some() {
             let working = self.cur_row().is_some_and(|r| r.status == Status::Working);
             return vec![h("↵", if working { "Queue" } else { "Send" }), h("⌥↵", "New line"), h("Esc", "Cancel")];
@@ -459,7 +725,22 @@ impl App {
         }
         if row.key.origin == Origin::Codex {
             let panel = if self.ui.open { h("Esc", "Back") } else { h("↵", "Open") };
-            let mut v = vec![panel, h("f", "Agent"), h("/", "Find")];
+            let mut v = vec![panel];
+            if row.key.device.is_none()
+                && self.observed.online
+                && self.observed.terminals.contains_key(&row.key.id)
+                && self.bridge.is_active()
+            {
+                v.push(h("t", "Terminal"));
+            }
+            if self.observed.controls(&row.key.id).is_some() {
+                let working = row.status == Status::Working;
+                v.push(h("r", if working { "Steer" } else { "Reply" }));
+                if working {
+                    v.push(h("x", "Interrupt"));
+                }
+            }
+            v.extend([h("f", "Agent"), h("/", "Find")]);
             if self.ui.open {
                 v.push(h("e", "Tools"));
             }
@@ -520,5 +801,131 @@ mod tests {
         assert_eq!(app.toast_text(), "No title to copy.");
         app.copy_text(String::new(), "Selection");
         assert_eq!(app.toast_text(), "No selection to copy.");
+    }
+
+    type Requests = tokio::sync::mpsc::Receiver<codex::Request>;
+
+    fn codex_app(working: bool) -> (App, Requests) {
+        use crate::util::sanitize::Sanitised;
+        let mut app = App::for_test(Bridge::NoOp, vec![]);
+        let (controls, rx) = codex::channel();
+        app.observed.controls = Some(controls);
+        app.observed.online = true;
+        app.observed.threads = vec![codex::Thread {
+            id: Sanitised::new("t1"),
+            name: Sanitised::new("Build"),
+            cwd: Sanitised::new("/tmp/x"),
+            model: None,
+            branch: None,
+            activity: if working { codex::Activity::Working } else { codex::Activity::Idle },
+            since: 0,
+            completed: false,
+            cli: false,
+            direct: true,
+        }]
+        .into();
+        app.land("laptop/codex:t1");
+        app.rebuild();
+        (app, rx)
+    }
+
+    fn answer(app: &mut App, rx: &mut Requests, o: Outcome) -> Command {
+        let cmd = rx.try_recv().unwrap().answer(o);
+        assert!(app.poll_codex());
+        cmd
+    }
+
+    fn turn(working: bool) -> Target {
+        Target { id: "t1".into(), turn: "u1".into(), working }
+    }
+
+    fn key(app: &mut App, code: KeyCode) {
+        app.handle_key(code, KeyModifiers::NONE);
+        app.rebuild();
+    }
+
+    #[test]
+    fn a_codex_reply_waits_for_its_turn_and_keeps_the_draft_on_failure() {
+        let (mut app, mut rx) = codex_app(false);
+        key(&mut app, KeyCode::Char('r'));
+        assert!(app.ui.open && app.ui.compose.is_some());
+        for c in "hi".chars() {
+            key(&mut app, KeyCode::Char(c));
+        }
+        key(&mut app, KeyCode::Enter);
+        assert!(app.toast_text().contains("Still checking"));
+        assert_eq!(rx.len(), 1, "no send before Ready");
+        answer(&mut app, &mut rx, Outcome::Ready(turn(false)));
+        assert_eq!(app.codex_hint(), Some(IDLE_HINT));
+        key(&mut app, KeyCode::Enter);
+        // Frozen on its way: keys, paste, Esc, and no second send.
+        key(&mut app, KeyCode::Char('x'));
+        app.paste("zz");
+        key(&mut app, KeyCode::Esc);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(rx.len(), 1);
+        assert_eq!(app.ui.compose.as_ref().map(Editor::text), Some("hi"));
+        assert_eq!(answer(&mut app, &mut rx, Outcome::Unknown), Command::Send(turn(false), "hi".into()));
+        assert_eq!(app.ui.compose.as_ref().map(Editor::text), Some("hi"), "draft kept");
+        key(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(answer(&mut app, &mut rx, Outcome::Ready(turn(false))), Command::Prepare { .. }),
+            "↵ only checks again"
+        );
+        assert_eq!(app.codex_hint(), Some(IDLE_HINT));
+        key(&mut app, KeyCode::Enter);
+        answer(&mut app, &mut rx, Outcome::Sent);
+        assert!(app.ui.compose.is_none() && app.ui.codex.is_none());
+    }
+
+    #[test]
+    fn a_lost_preparation_is_not_an_uncertain_write() {
+        let (mut app, mut rx) = codex_app(false);
+        key(&mut app, KeyCode::Char('r'));
+        app.paste("draft");
+        drop(rx.try_recv().unwrap());
+        assert!(app.poll_codex());
+        assert!(app.notice(Instant::now()).unwrap().contains("Nothing sent"));
+        assert_eq!(app.ui.compose.as_ref().map(Editor::text), Some("draft"));
+    }
+
+    #[test]
+    fn a_codex_interrupt_needs_y_once_its_turn_is_known() {
+        let (mut app, mut rx) = codex_app(true);
+        key(&mut app, KeyCode::Char('x'));
+        assert!(app.ui.compose.is_none());
+        key(&mut app, KeyCode::Char('y'));
+        key(&mut app, KeyCode::Tab);
+        assert_eq!((rx.len(), app.ui.page), (1, crate::tui::Page::Sessions), "blocked while checking");
+        answer(&mut app, &mut rx, Outcome::Ready(turn(true)));
+        assert!(matches!(app.footer(&app.body()), Footer::Confirm { .. }));
+        key(&mut app, KeyCode::Char('y'));
+        assert_eq!(answer(&mut app, &mut rx, Outcome::Interrupted), Command::Interrupt(turn(true)));
+        assert!(app.ui.codex.is_none());
+        assert_eq!(app.notice(Instant::now()), Some("Interrupted."));
+        // A notification click never carries a draft to another session.
+        key(&mut app, KeyCode::Char('i'));
+        app.land("laptop/s1");
+        app.rebuild();
+        assert!(app.ui.codex.is_none() && app.ui.compose.is_none());
+    }
+
+    #[test]
+    fn a_codex_draft_cannot_switch_connections() {
+        let (mut app, mut rx) = codex_app(true);
+        key(&mut app, KeyCode::Char('r'));
+        answer(&mut app, &mut rx, Outcome::Ready(turn(true)));
+        app.paste("check docs");
+        let (next, other) = codex::channel();
+        app.observed.controls = Some(next);
+        key(&mut app, KeyCode::Enter);
+        assert!(rx.is_empty() && other.is_empty());
+        assert!(app.sessions_hints().iter().any(|(k, _)| *k == "Ctrl+Y"));
+        app.observed = codex::Snapshot::default();
+        app.rebuild();
+        assert_eq!(app.cur_row().unwrap().status, Status::Offline);
+        assert_eq!(app.ui.compose.as_ref().map(Editor::text), Some("check docs"));
+        key(&mut app, KeyCode::Esc);
+        assert!(app.cur_row().is_none());
     }
 }

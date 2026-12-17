@@ -25,7 +25,7 @@ docker run --rm -v "$PWD":/src:ro nerve-linux-e2e bash /e2e.sh
 
 Runs in about a minute after the first build. It uses Rust 1.85 (the MSRV)
 with real procps, inotify, tmux and an X11 clipboard (Xvfb + xclip), plus
-stand-ins for `claude` and `notify-send`, so no Claude account is needed.
+stand-ins for `claude`, `codex` and `notify-send`, so no agent account is needed.
 It checks:
 
 - the build, clippy and tests on Linux at the MSRV, with `--locked`;
@@ -36,6 +36,7 @@ It checks:
 - the clipboard fallback (with the job's `CLAUDE_CONFIG_DIR` pinned) and
   `claude attach` in a tmux split;
 - the session panel naming a background job's folder and what it waits for;
+- `t` choosing the correct Codex writer among two same-folder tmux windows;
 - SIGTERM reaching only the targeted session;
 - nerve exiting after its tty dies (the watchdog), including when the
   tmux server is killed outright.
@@ -184,7 +185,10 @@ TUI as alpha.
 `cargo test --all-targets` includes a temporary Unix WebSocket owner. It
 checks read-only method order, paging, interleaved status and approval
 messages, transient lookup errors, interrupted turns, bounded incremental
-history, oversized replies and stale selections. Tests also use real
+history, oversized replies and stale selections. A separate action test
+checks the exact write parameters, changed turns, waiting flags, ambiguous
+replies and losing the connection after a write. UI tests cover frozen drafts,
+confirmation, reconnects and duplicate keys. Tests also use real
 file descriptors with a synthetic process table to distinguish writers
 from readers and verify cleanup and deduplication. No Codex install needed.
 
@@ -199,7 +203,7 @@ For a manual run, follow [Local Codex sessions](DEPLOYMENT.md#local-codex-sessio
    first; filtering it out should show a hidden attention count.
 3. At 120 and 80 columns open Codex, run a turn, scroll, expand tools with
    `e`, and switch sessions rapidly. Only the selected chat should appear.
-   Check `i`, `1`, `x` and `H` cannot act on Codex. Answer in Codex.
+   While waiting for permission, check `i`, `1`, `x` and `H` cannot act. Answer in Codex.
 4. Optionally run `codex app-server --listen unix://` in an isolated home
    and `codex --remote unix://` with the same home. Expect one row, even if
    a writer is also visible. With `socket = "default"` pinned, stopping the
@@ -231,6 +235,32 @@ For a manual run, follow [Local Codex sessions](DEPLOYMENT.md#local-codex-sessio
     incremental updates to a user thread, expect no repeat helper reads
     before the next full refresh. Close the helper and reuse its ID for a
     user thread: the new conversation should appear.
+11. In the same tmux session as nerve open two standalone Codex CLI panes
+    in the same folder. Press `t` for each. Check the exact pane is focused,
+    including across windows. Close a target before pressing `t`; nerve must
+    not switch to the other session. Repeat on macOS with two Ghostty tabs
+    outside tmux. A shared server without a terminal binding should show
+    neither the shortcut nor a jump. A pinned offline row should explain why.
+    Run `/new` in a standalone CLI. Before sending a prompt, `t` may focus
+    the CLI but should not change the conversation. Once the same CLI holds
+    both conversations open for writing, verify `t` refuses either target,
+    even if the list hasn't refreshed yet.
+12. Scroll up during an active Claude or Codex conversation. Add a message:
+    the visible text should stay put with **New messages** above the footer.
+    Switch tabs and return. `End` clears the notice and resumes following.
+    With a test server update a running command in place to exit 101; check
+    that the summary changes but no new-message notice is raised.
+
+13. With two ordinary CLI sessions on a supporting automatic server, select
+    one and press `r` while idle. Send a harmless message with `Enter`.
+    Check the original CLI and the other conversation. During a long turn
+    try `r` to steer, then `x` and `Esc` to cancel, and `x` and `y` to
+    interrupt. Only the chosen turn should stop. Repeat at 80 columns.
+14. Finish a turn in Codex and start another while composing a steer or
+    confirming an interrupt. The replacement must be untouched. Check the
+    unsent text is still available. Disconnect and reconnect the server
+    during submission: no automatic retry. Repeat on a pinned socket and
+    standalone writer: neither should offer direct input.
 
 ## 5. Selecting and copying in Sessions
 

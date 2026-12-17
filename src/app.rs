@@ -85,6 +85,9 @@ struct Ui {
     open: bool,
     /// The prompt being typed into the panel.
     compose: Option<crate::tui::editor::Editor>,
+    /// A reply to or interrupt of one Codex session, while one is open.
+    codex: Option<sessions::Codex>,
+    codex_notice: Option<(&'static str, Instant)>,
     filter: Option<Origin>,
     expanded: bool,
     find: Option<String>,
@@ -100,6 +103,8 @@ struct Ui {
     /// Lines the panel is scrolled up, and the session it is for.
     scroll: Cell<usize>,
     scroll_for: Option<RowKey>,
+    /// The open conversation grew below while scrolled up.
+    unread: bool,
     screen: Option<(RowKey, Vec<String>)>,
     /// An answer on its way: shown under the question until it resolves.
     sending: Option<(RowKey, String, Instant)>,
@@ -131,7 +136,49 @@ const TMUX_MOUSE: &str = "tmux mouse off · Enable: tmux set mouse on";
 /// Only the open conversation. Spinner frames and scrolling reuse wrapped lines.
 struct Layout {
     fingerprint: u64,
+    /// Width, theme, tools and session: what must hold to keep the reading place.
+    frame: u64,
     lines: Vec<crate::tui::paint::Ln>,
+    /// Each message's hash and lines to the end, to match a later layout.
+    ids: Vec<u64>,
+    tails: Vec<usize>,
+}
+
+/// Shown while scrolled up when the open conversation grew below.
+const NEW_MESSAGES: &str = "New messages · End to follow";
+
+/// How many lines the conversation grew below lines both layouts share,
+/// and whether anything new came. Messages match by hash, so older ones
+/// leaving the retained window above don't count. None if none match.
+fn grew(old_ids: &[u64], old_tails: &[usize], ids: &[u64], tails: &[usize], scroll: usize) -> Option<(isize, bool)> {
+    let first = *ids.first()?;
+    // Where the new window starts in the old one: prefer an agreement that
+    // runs to the old end (bar a message still being written), then the longest.
+    let (d, mut m) = (0..old_ids.len())
+        .filter(|&d| old_ids[d] == first)
+        .map(|d| (d, old_ids[d..].iter().zip(ids).take_while(|(a, b)| a == b).count()))
+        .max_by_key(|&(d, m)| (d + m + 1 >= old_ids.len(), m, std::cmp::Reverse(d)))?;
+    // A tool finishing or an assistant streaming into the same item is
+    // not a new message. Only count items beyond the old window.
+    let fresh = ids.len() > old_ids.len() - d;
+    // An edit *above* the reader (e.g. a folded tool becoming a failure)
+    // must not move them. Prefer the last visible message if it survived.
+    if let Some(i) = old_tails.iter().rposition(|&tail| tail > scroll) {
+        if i >= d && i - d > m && ids.get(i - d) == Some(&old_ids[i]) {
+            return Some((tails[i - d] as isize - old_tails[i] as isize, fresh));
+        }
+    }
+    // A run of tools folds as one: start the changed part at its run.
+    while m > 0
+        && (tails.get(m).is_some_and(|t| *t == tails[m - 1])
+            || old_tails.get(d + m).is_some_and(|t| *t == old_tails[d + m - 1]))
+    {
+        m -= 1;
+    }
+    // The old start had a blank line above it that a new first message lacks.
+    let blank = usize::from(m == 0 && d > 0);
+    let new = tails.get(m).copied().unwrap_or(0) + blank;
+    Some((new as isize - old_tails.get(d + m).copied().unwrap_or(0) as isize, fresh))
 }
 
 pub(crate) struct App {
@@ -353,6 +400,10 @@ impl App {
     /// Something on screen moves: a working or starting session's
     /// spinner, or the panel waiting for its transcript.
     fn animating(&self) -> bool {
+        // Codex's answer is polled each pass: keep passes short meanwhile.
+        if self.ui.codex.as_ref().is_some_and(|c| c.waiting()) {
+            return true;
+        }
         if self.ui.page != Page::Sessions {
             return false;
         }
@@ -369,6 +420,7 @@ impl App {
                 && self.cur_row().is_some_and(|r| {
                     r.status == Status::Starting
                         || (r.key.origin == Origin::Codex
+                            && r.status != Status::Offline
                             && self.observed.online
                             && self.observed.transcript(&r.key.id).is_none())
                 }))
@@ -406,19 +458,27 @@ impl App {
         self.rebuild();
     }
 
-    /// The tmux mouse reminder, only over the plain Sessions list.
+    /// New messages below the open panel's reading place, or the tmux
+    /// mouse reminder, only over the plain Sessions list.
     fn notice(&self, now: Instant) -> Option<&'static str> {
         let ui = &self.ui;
-        let plain = self.focused
+        if let Some((text, until)) = ui.codex_notice {
+            if ui.page == Page::Sessions && ui.open && now < until && ui.toast.is_none() {
+                return Some(text);
+            }
+        }
+        let calm = self.focused
             && ui.page == Page::Sessions
-            && !ui.open
             && ui.dialog.is_none()
-            && ui.toast.is_none()
             && ui.confirm.is_none()
             && ui.compose.is_none()
+            && ui.codex.is_none()
             && !ui.finding
-            && ui.find.is_none()
             && ui.selection.is_none();
+        if calm && ui.open && ui.unread && ui.scroll.get() > 0 && ui.screen.is_none() {
+            return Some(if ui.width < 30 { "New messages" } else { NEW_MESSAGES });
+        }
+        let plain = calm && !ui.open && ui.toast.is_none() && ui.find.is_none();
         ui.tmux_mouse_until.filter(|until| plain && now < *until).map(|_| TMUX_MOUSE)
     }
 
@@ -449,6 +509,7 @@ impl App {
             self.say(msg);
             any = true;
         }
+        any |= self.poll_codex();
         any
     }
 
@@ -560,6 +621,17 @@ impl App {
         };
         let now = crate::util::now_secs();
         rows.extend(self.observed.threads.iter().map(|t| model::codex_row(t, self.observed.online, now)));
+        // Don't let a vanished owner turn ongoing typing into shortcuts
+        // on the next row. Keep only the editor's row, visibly offline,
+        // until the user copies or dismisses the draft.
+        if let Some(c) = self.ui.codex.as_ref().filter(|_| self.ui.compose.is_some()) {
+            if !rows.iter().any(|r| &r.key == c.key()) {
+                if let Some(mut r) = self.row(c.key()).cloned() {
+                    r.status = Status::Offline;
+                    rows.push(r);
+                }
+            }
+        }
         rows.extend(self.peer_rows());
         rows.extend(self.start_rows());
         rows.extend(self.approval_rows());
@@ -603,6 +675,11 @@ impl App {
             self.ui.cur = visible.next().cloned();
             self.ui.compose = None;
         }
+        // A Codex box never follows the cursor to another session.
+        if self.ui.codex.as_ref().is_some_and(|c| Some(c.key()) != self.ui.cur.as_ref()) {
+            self.ui.compose = None;
+            self.drop_codex();
+        }
         let want = match (&self.ui.cur, self.ui.open && self.ui.page == Page::Sessions) {
             (Some(k), true) if k.origin == Origin::Claude && k.device.is_none() => {
                 self.registry.get(&k.id).and_then(|s| s.jsonl_path.clone())
@@ -615,8 +692,11 @@ impl App {
         }
         // Another session starts at its newest lines.
         if self.ui.scroll_for != self.ui.cur {
+            self.ui.codex_notice = None;
+            self.layout = None;
             self.ui.screen = None;
             self.ui.scroll.set(0);
+            self.ui.unread = false;
             self.ui.expanded = false;
             self.ui.scroll_for = self.ui.cur.clone();
         }
@@ -649,6 +729,7 @@ impl App {
         };
         self.ui.filter = None;
         self.ui.compose = None;
+        self.drop_codex();
         self.ui.page = Page::Sessions;
         self.ui.dialog = None;
         self.ui.confirm = None;
@@ -699,8 +780,11 @@ impl App {
     /// page a left drag selects text and a left click (on release, without
     /// moving) selects the session. A second click opens its panel.
     fn mouse(&mut self, m: MouseEvent, buf: Option<&Buffer>) {
-        let free =
-            self.ui.dialog.is_none() && self.ui.confirm.is_none() && self.ui.compose.is_none() && !self.ui.finding;
+        let free = self.ui.dialog.is_none()
+            && self.ui.confirm.is_none()
+            && self.ui.compose.is_none()
+            && self.ui.codex.is_none()
+            && !self.ui.finding;
         let sessions = free && self.ui.page == Page::Sessions;
         let up = match m.kind {
             MouseEventKind::ScrollUp => true,
@@ -754,7 +838,7 @@ impl App {
         self.ui.selection = None;
         if sessions && self.ui.open && crate::tui::sessions::over_panel(self.ui.width, m.column) {
             self.scroll_by(if up { WHEEL as isize } else { -(WHEEL as isize) });
-        } else {
+        } else if self.ui.codex.is_none() {
             self.handle_key(if up { KeyCode::Up } else { KeyCode::Down }, KeyModifiers::NONE);
         }
     }
@@ -781,7 +865,7 @@ impl App {
             self.find_key(code);
             return;
         }
-        if self.ui.compose.is_some() {
+        if self.ui.compose.is_some() || self.ui.codex.is_some() {
             self.compose_key(code, modifiers);
             return;
         }
@@ -830,17 +914,43 @@ impl App {
     fn prepare_layout(&mut self) {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let Some(said) = self.open_here().and_then(|_| self.current_transcript()) else {
-            self.layout = None;
+            // While away on another page or waiting for the same history
+            // to reload, retain only the existing, scrolled panel. Switching
+            // sessions clears it in rebuild, closing it releases it here.
+            if !self.ui.open || self.ui.scroll.get() == 0 {
+                self.layout = None;
+                self.ui.unread = false;
+            }
             return;
         };
         let width = crate::tui::sessions::panel_width(self.ui.width);
         let mut hash = DefaultHasher::new();
-        (width, self.theme_index, self.ui.expanded, &self.ui.cur, said).hash(&mut hash);
+        (width, self.theme_index, self.ui.expanded, &self.ui.cur).hash(&mut hash);
+        let frame = hash.finish();
+        said.hash(&mut hash);
         let fingerprint = hash.finish();
         if self.layout.as_ref().is_none_or(|l| l.fingerprint != fingerprint) {
             let ink = crate::tui::paint::Ink::new(self.theme());
-            let lines = crate::tui::detail::transcript(said, &ink, width, self.ui.expanded);
-            self.layout = Some(Layout { fingerprint, lines });
+            let (lines, tails) = crate::tui::detail::transcript_tails(said, &ink, width, self.ui.expanded);
+            let ids: Vec<u64> = said
+                .iter()
+                .map(|s| {
+                    let mut h = DefaultHasher::new();
+                    s.hash(&mut h);
+                    h.finish()
+                })
+                .collect();
+            // Scrolled up: keep the lines being read where they are.
+            let s = self.ui.scroll.get();
+            let old = self.layout.take().filter(|l| l.frame == frame && s > 0 && self.ui.screen.is_none());
+            if let Some((by, fresh)) = old.and_then(|o| grew(&o.ids, &o.tails, &ids, &tails, s)) {
+                self.ui.scroll.set(s.saturating_add_signed(by).max(1));
+                self.ui.unread |= fresh;
+            }
+            self.layout = Some(Layout { fingerprint, frame, lines, ids, tails });
+        }
+        if self.ui.scroll.get() == 0 {
+            self.ui.unread = false;
         }
     }
 
@@ -902,6 +1012,7 @@ impl App {
                 compose: self.ui.compose.as_ref(),
                 sending,
                 can_compose: self.can_compose(),
+                codex_hint: self.codex_hint(),
             },
             body,
             footer,
@@ -953,6 +1064,9 @@ impl App {
                     hints: vec![("y", "Forget".into()), ("Any other key", "Cancel".into())],
                 },
             };
+        }
+        if let Some(f) = self.codex_confirm() {
+            return f;
         }
         if self.ui.finding {
             return Footer::Find(self.ui.find.clone().unwrap_or_default());
@@ -1082,6 +1196,8 @@ mod app_tests {
             activity,
             since: 0,
             completed,
+            cli: false,
+            direct: false,
         };
         let seen = |app: &mut App, epoch: u64, prev: codex::Thread| {
             app.observed.epoch = epoch;
@@ -1131,16 +1247,22 @@ mod app_tests {
                 branch: None,
                 since: 0,
                 completed: false,
+                cli: false,
+                direct: false,
             }]
             .into(),
             chat: Some(("shared".into(), vec![Said::Assistant("hello".into())].into())),
+            ..Default::default()
         };
         app.land("laptop/codex:shared");
         app.rebuild();
         let key = app.ui.cur.clone().unwrap();
         assert_eq!(key.origin, Origin::Codex);
         assert_eq!(app.current_transcript().unwrap(), [Said::Assistant("hello".into())]);
-        for ch in "1inxprPtH".chars() {
+        assert!(!app.sessions_hints().iter().any(|(key, _)| *key == "t"));
+        press(&mut app, KeyCode::Char('t'));
+        assert!(app.toast_text().contains("No verified terminal"));
+        for ch in "1inxprPH".chars() {
             press(&mut app, KeyCode::Char(ch));
             assert!(app.toast_text().contains("Read-only"));
             assert!(app.ui.compose.is_none() && app.ui.dialog.is_none() && app.ui.confirm.is_none());
@@ -1166,6 +1288,8 @@ mod app_tests {
         app.observed.online = false;
         press(&mut app, KeyCode::Char('!'));
         assert_eq!(app.cur_row().unwrap().status, Status::Offline);
+        press(&mut app, KeyCode::Char('t'));
+        assert!(app.toast_text().contains("Codex is offline"));
         assert_eq!(app.order().len(), 2);
     }
 
@@ -1564,5 +1688,90 @@ mod app_tests {
         app.ui.sync_cursor = 9;
         app.sync_move(-1);
         assert_eq!(app.ui.sync_cursor, 1, "a stale cursor counts from the last folder");
+    }
+
+    #[test]
+    fn scrolled_up_reading_stays_put_as_the_conversation_grows() {
+        let said =
+            |r: std::ops::Range<usize>| -> Vec<Said> { r.map(|i| Said::Assistant(format!("message {i}"))).collect() };
+        let chat = |app: &mut App, s: Vec<Said>| app.observed.chat = Some(("t1".into(), s.into()));
+        let mut app = App::for_test(Bridge::NoOp, vec![]);
+        app.observed.online = true;
+        app.observed.threads = vec![codex::Thread {
+            id: Sanitised::new("t1"),
+            name: Sanitised::new("Build"),
+            cwd: Sanitised::new("/tmp/x"),
+            model: None,
+            branch: None,
+            activity: codex::Activity::Working,
+            since: 0,
+            completed: false,
+            cli: false,
+            direct: false,
+        }]
+        .into();
+        chat(&mut app, said(0..20));
+        app.land("laptop/codex:t1");
+        app.rebuild();
+        app.ui.width = 120;
+        app.prepare_layout();
+        assert!(app.ui.open);
+        let at = |app: &App| {
+            let l = &app.layout.as_ref().unwrap().lines;
+            l[l.len() - app.ui.scroll.get() - 1].plain()
+        };
+        app.ui.scroll.set(6);
+        let read = at(&app);
+        assert!(read.contains("message 16"), "{read}");
+        chat(&mut app, said(0..23));
+        app.prepare_layout();
+        assert_eq!((at(&app), app.ui.scroll.get()), (read.clone(), 12), "appended below");
+        assert_eq!(app.notice(Instant::now()), Some(NEW_MESSAGES));
+        press(&mut app, KeyCode::Tab);
+        app.prepare_layout();
+        assert_eq!(app.notice(Instant::now()), None, "not on Sync");
+        press(&mut app, KeyCode::BackTab);
+        app.observed.chat = None;
+        app.prepare_layout();
+        chat(&mut app, said(4..24));
+        app.prepare_layout();
+        assert_eq!(at(&app), read, "older turns left the window above");
+        app.ui.dialog = Some(Dialog::Keys);
+        assert_eq!(app.notice(Instant::now()), None, "not over a dialog");
+        app.ui.dialog = None;
+        press(&mut app, KeyCode::End);
+        app.prepare_layout();
+        assert_eq!((app.ui.unread, app.notice(Instant::now())), (false, None));
+        chat(&mut app, said(4..26));
+        app.prepare_layout();
+        assert_eq!((app.ui.scroll.get(), app.notice(Instant::now())), (0, None), "at the bottom it follows");
+    }
+
+    #[test]
+    fn growth_is_counted_from_the_start_of_a_folding_tool_run() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let ink = crate::tui::paint::Ink::new(&Theme::catalog(None)[0]);
+        let lay = |s: &[Said]| {
+            let ids = s.iter().map(|m| {
+                let mut h = DefaultHasher::new();
+                m.hash(&mut h);
+                h.finish()
+            });
+            (ids.collect::<Vec<_>>(), crate::tui::detail::transcript_tails(s, &ink, 80, false).1)
+        };
+        let mut s: Vec<Said> = vec![Said::You("go".into())];
+        s.extend((0..4).map(|i| Said::Tool(format!("Bash {i}"))));
+        let (oi, ot) = lay(&s);
+        s.push(Said::Tool("Bash 4".into()));
+        let (ni, nt) = lay(&s);
+        assert_eq!(grew(&oi, &ot, &ni, &nt, 2), Some((0, true)), "five tools fold into as many lines as four");
+        s.push(Said::Assistant("done".into()));
+        let (mi, mt) = lay(&s);
+        assert_eq!(grew(&ni, &nt, &mi, &mt, 2), Some((2, true)));
+        assert_eq!(grew(&mi, &mt, &mi, &mt, 2), Some((0, false)));
+        s[2] = Said::Failure("Failed: Bash 1".into());
+        let (fi, ft) = lay(&s);
+        assert_eq!(grew(&mi, &mt, &fi, &ft, 1), Some((0, false)), "tool updated above the reader");
+        assert!(!grew(&mi, &mt, &fi, &ft, 7).unwrap().1, "tool updated below the reader");
     }
 }

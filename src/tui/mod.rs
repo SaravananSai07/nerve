@@ -68,6 +68,9 @@ pub(crate) struct DetailView<'a> {
     pub(crate) sending: Option<&'a str>,
     /// Can a prompt be sent from here at all (sync running).
     pub(crate) can_compose: bool,
+    /// A Codex session's composer line (`Reply`, `Steer`, …), only when
+    /// the coordinator can act on it; None keeps it read-only.
+    pub(crate) codex_hint: Option<&'static str>,
 }
 
 /// What the page other than Sessions shows, built only while it is open.

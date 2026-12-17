@@ -55,6 +55,40 @@ and a failed request may show **Idle**. Transcript-only sessions do not send
 **Finished** alerts, even on success. Check the result in Codex. A new
 terminal may not appear until its first turn.
 
+**Reading a thread and jumping to a terminal are separate.** For `t`, run
+nerve in the same tmux session as the standalone CLI, or in Ghostty on
+macOS with Automation access. The CLI must be the sole writer of its
+rollout, in the foreground. Background jobs, `codex exec`, shared servers
+without a client binding and pinned sockets don't qualify. If the tab
+closes or changes, refresh your selection after the next scan. A missing
+shortcut doesn't mean monitoring is broken. No configuration is required.
+
+`t` focuses a terminal; it doesn't reopen a conversation. After `/new`,
+a standalone CLI can keep the previous conversation open while showing a
+blank prompt. If the CLI holds two conversation files open for writing,
+nerve won't jump to either. A shared server can keep multiple conversations
+loaded even after their terminals close. Its parent process identifies
+which CLI started it, not which conversation that CLI is displaying.
+
+**Direct input** does not depend on `t` or sync. The automatically discovered
+same-user server must report a loaded, non-ephemeral user conversation
+that accepts input and has no pending question or approval. `r` (or `i`)
+opens Reply when idle and Steer while working. Use `x`, then `y` to interrupt
+one running turn. Permissions, questions and unsupported sessions stay in
+Codex. This was tested with CLI 0.178.0; older servers may omit the required
+metadata. `--no-daemon` does not provide an app-server connection.
+
+A reply can run tools in the background, even if the original terminal
+closed. If another turn begins at the instant of submission, Codex may
+join it. Steering and interruption instead specify one exact turn. If the
+conversation changes while you type, check it before starting again. On
+uncertain delivery, check the conversation before resending: nerve never
+replays a write on reconnect. `Ctrl+Y` copies the current draft before you
+close it with `Esc`. After a refusal, `Enter` checks the current turn again
+before a second `Enter` sends. A changed connection requires a new composer.
+Codex can acknowledge a steer before it appears in the transcript, sometimes
+only showing the text when the turn ends.
+
 If a session is missing, check that both programs run as the same user with
 matching `CODEX_HOME` (default `~/.codex`). Private runtimes need an
 accessible writer under `sessions/`; restricted process visibility,
@@ -76,7 +110,7 @@ Alternatively, to watch **only** a specific trusted same-user server:
 socket = "/absolute/path/to/owner.sock"  # or "default" for the standard socket
 ```
 
-This disables standalone discovery. Remove the override to restore automatic
+This disables standalone discovery and direct input. Remove the override to restore automatic
 mode. `default` resolves to `$CODEX_HOME/app-server-control/app-server-control.sock`.
 **Codex offline** means nerve cannot reach or initialize the pinned owner.
 Check the socket, user and Codex version (tested with CLI 0.178.0). Only

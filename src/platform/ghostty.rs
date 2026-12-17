@@ -440,6 +440,38 @@ end run"#;
     Ok(())
 }
 
+/// Focus the one Ghostty terminal whose tty is exactly `tty` and whose
+/// foreground process is `pid`, re-checked just before focusing. Never
+/// launches Ghostty.
+pub(crate) fn focus_codex(tty: &str, pid: u32) -> anyhow::Result<()> {
+    if !tty.starts_with("/dev/ttys") || !super::tmux::exact_tty(tty) || pid == 0 || pid > 99_999_999 {
+        anyhow::bail!("invalid focus target");
+    }
+    const SCRIPT: &str = r#"on run argv
+    set wantTty to item 1 of argv
+    set wantPid to (item 2 of argv) as integer
+    if application "Ghostty" is not running then error "not running"
+    tell application "Ghostty"
+        set found to {}
+        repeat with t in (every terminal)
+            if (tty of t) is wantTty then set end of found to (id of t)
+        end repeat
+        if (count of found) is not 1 then error "not unique"
+        set tid to item 1 of found
+        set t to terminal id tid
+        if (tty of t) is not wantTty or (pid of t) is not wantPid then error "changed"
+        focus terminal id tid
+    end tell
+    return ""
+end run"#;
+    let output =
+        run_applescript(SCRIPT, &[tty, &pid.to_string()]).map_err(|_| anyhow::anyhow!("osascript unavailable"))?;
+    if !output.status.success() {
+        anyhow::bail!("no unique Ghostty terminal for that session");
+    }
+    Ok(())
+}
+
 /// Terminal id for a session without the own-terminal probe, which needs
 /// a TUI to show its title and so can't run from a headless sync agent.
 pub(crate) fn terminal_id_headless(target: &SessionTarget) -> Option<String> {

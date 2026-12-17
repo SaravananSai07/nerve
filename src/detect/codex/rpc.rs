@@ -1,5 +1,7 @@
-//! A single, read-only JSON-RPC connection to the app server that actually
-//! owns the threads. A new stdio server cannot see another owner's live set.
+//! A single JSON-RPC connection to the app server that actually owns the
+//! threads. A new stdio server cannot see another owner's live set. It only
+//! reads, except for explicit user actions (see `actions`) on the automatic
+//! local socket; a pinned server stays read-only.
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;

@@ -11,7 +11,7 @@ use std::time::UNIX_EPOCH;
 use serde_json::Value;
 
 use super::{field, id, item, text, Activity, Said, Sanitised, Snapshot, Thread, MAX_CHAT, MAX_TEXT, MAX_THREADS};
-use crate::detect::process::{comm_name, ProcessTable};
+use crate::detect::process::{comm_name, ProcessInfo, ProcessTable};
 use crate::util::fs::{open_nofollow, FileKey};
 
 const WINDOW: u64 = 256 * 1024;
@@ -19,7 +19,7 @@ const WINDOW: u64 = 256 * 1024;
 // Darwin exposes these via <sys/proc_info.h>. libc has the vnode and
 // descriptor definitions but not the enclosing vnode_fdinfowithpath.
 #[cfg(target_os = "macos")]
-fn writable_files(pid: u32, mut visit: impl FnMut(&Path, u64)) {
+fn writable_files(pid: u32, mut visit: impl FnMut(&Path, u64)) -> bool {
     use nix::libc;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
@@ -47,7 +47,8 @@ fn writable_files(pid: u32, mut visit: impl FnMut(&Path, u64)) {
             std::mem::size_of_val(fds.as_slice()) as i32,
         )
     };
-    for fd in fds.iter().take(n.max(0) as usize / size_of::<libc::proc_fdinfo>()) {
+    let count = n.max(0) as usize / size_of::<libc::proc_fdinfo>();
+    for fd in fds.iter().take(count) {
         if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
             continue;
         }
@@ -73,14 +74,15 @@ fn writable_files(pid: u32, mut visit: impl FnMut(&Path, u64)) {
         let bytes = unsafe { std::slice::from_raw_parts(path.as_ptr().cast::<u8>(), path.len()) };
         visit(Path::new(OsStr::from_bytes(bytes)), info.vnode.vip_vi.vi_stat.vst_ino);
     }
+    count < fds.len()
 }
 
 #[cfg(target_os = "linux")]
-fn writable_files(pid: u32, mut visit: impl FnMut(&Path, u64)) {
+fn writable_files(pid: u32, mut visit: impl FnMut(&Path, u64)) -> bool {
     use nix::libc;
     let root = PathBuf::from(format!("/proc/{pid}"));
-    let Ok(fds) = std::fs::read_dir(root.join("fd")) else { return };
-    for fd in fds.take(1024).flatten() {
+    let Ok(mut fds) = std::fs::read_dir(root.join("fd")) else { return false };
+    for fd in fds.by_ref().take(1024).flatten() {
         let Ok(path) = std::fs::read_link(fd.path()) else { continue };
         if path.extension().is_none_or(|ext| ext != "jsonl") {
             continue;
@@ -93,10 +95,13 @@ fn writable_files(pid: u32, mut visit: impl FnMut(&Path, u64)) {
             visit(&path, ino);
         }
     }
+    fds.next().is_none()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn writable_files(_: u32, _: impl FnMut(&Path, u64)) {}
+fn writable_files(_: u32, _: impl FnMut(&Path, u64)) -> bool {
+    false
+}
 
 #[derive(Default)]
 pub(super) struct Writers {
@@ -104,7 +109,102 @@ pub(super) struct Writers {
     chat: Option<(String, FileKey, Arc<[Said]>)>,
 }
 
+/// The terminal of a standalone interactive Codex writer, for focus only.
+/// Invariant: comes only from the writer process holding this rollout open,
+/// never from a shared RPC owner, daemon, headless process or a cwd, so an
+/// owner never acquires a target by itself. Anything ambiguous has none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Terminal {
+    pid: u32,
+    tty: Sanitised,
+    inode: u64,
+}
+
+impl Terminal {
+    /// Fresh action-time check, failing closed: `pid` is still Codex in the
+    /// foreground group of the same tty, and still the sole rollout writer
+    /// of the same inode, whose bounded header names thread `id`.
+    pub(crate) fn verify(&self, id: &str) -> Option<(&str, u32)> {
+        // Re-run discovery on demand, not just the selected PID: a second
+        // process may have resumed this thread since our last scan.
+        let mut live = Writers::default();
+        live.refresh(&ProcessTable::refreshed(), &super::home()?);
+        let suffix = format!("-{id}.jsonl");
+        let mut matches = live
+            .files
+            .iter()
+            .filter(|(path, _)| path.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.ends_with(&suffix)));
+        let (path, writer) = matches.next()?;
+        if matches.next().is_some() || writer.terminal.as_ref() != Some(self) {
+            return None;
+        }
+        let key = FileKey::of(path).filter(|k| k.inode == self.inode)?;
+        let t = header(&open(path, key)?, path, 0)?;
+        if !t.cli || t.id.as_str() != id {
+            return None;
+        }
+        let out = std::process::Command::new("ps")
+            .args(["-p", &self.pid.to_string(), "-o", "ucomm=,tty=,pgid=,tpgid="])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() || !foreground(std::str::from_utf8(&out.stdout).ok()?, self.tty.as_str()) {
+            return None;
+        }
+        Some((self.tty.as_str(), self.pid))
+    }
+}
+
+/// `ps -o ucomm=,tty=,pgid=,tpgid=`: Codex, same tty, foreground group.
+fn foreground(out: &str, tty: &str) -> bool {
+    let fields: Vec<&str> = out.split_whitespace().collect();
+    let [comm, t, pgid, tpgid] = fields[..] else { return false };
+    let (Ok(pgid), Ok(tpgid)) = (pgid.parse::<i64>(), tpgid.parse::<i64>()) else { return false };
+    comm_name(comm) == "codex" && tty_path(t).as_deref() == Some(tty) && pgid > 0 && pgid == tpgid
+}
+
+/// `ps` tty column as a device path: bare (`ttys003`, `pts/3`, `tty1`) or
+/// macOS short (`s003`). No tty (`?`, `??`) or anything else is None.
+fn tty_path(raw: &str) -> Option<String> {
+    let digits = |s: &str| !s.is_empty() && s.len() <= 6 && s.bytes().all(|b| b.is_ascii_digit());
+    let name = raw.trim();
+    let name = name.strip_prefix("/dev/").unwrap_or(name);
+    let name = match name.strip_prefix('s') {
+        Some(n) if digits(n) => format!("ttys{n}"),
+        _ => name.to_owned(),
+    };
+    let ok = name.strip_prefix("ttys").or_else(|| name.strip_prefix("pts/")).or_else(|| name.strip_prefix("tty"));
+    ok.is_some_and(digits).then(|| format!("/dev/{name}"))
+}
+
+/// The header must also say `cli`. A resumed CLI file can retain that
+/// source even if it is now open in a server or `exec`, so veto those
+/// launch modes too. A positional argument may simply be the prompt.
+fn interactive(p: &ProcessInfo) -> Option<Sanitised> {
+    let mut args = p.args.split_whitespace();
+    if comm_name(&p.comm) != "codex"
+        || args.next().map(comm_name) != Some("codex")
+        || args.any(|a| {
+            a.starts_with("--remote") || matches!(a, "app-server" | "exec" | "e" | "review" | "mcp-server" | "daemon")
+        })
+    {
+        return None;
+    }
+    tty_path(&p.tty).map(Sanitised::new)
+}
+
+/// A rollout file directly named under the canonical sessions root.
+fn rollout(path: &Path, root: &Path) -> bool {
+    if !path.starts_with(root) || path.components().any(|c| c == std::path::Component::ParentDir) {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    name.starts_with("rollout-") && name.ends_with(".jsonl") && Sanitised::new(name) == name
+}
+
 struct Writer {
+    terminal: Option<Terminal>,
     inode: u64,
     checked: Option<FileKey>,
     thread: Option<Thread>,
@@ -134,9 +234,11 @@ impl Writers {
     /// Only on a fresh process table. Never enumerate the history tree.
     pub(super) fn refresh(&mut self, table: &ProcessTable, home: &Path) -> Option<PathBuf> {
         use std::os::unix::fs::FileTypeExt;
-        let mut next = BTreeMap::new();
+        let mut next: BTreeMap<PathBuf, Writer> = BTreeMap::new();
         let mut pids = table.procs().iter().filter(|p| comm_name(&p.comm) == "codex").peekable();
         let mut socket = None;
+        // Suppress focus when we hit a scan bound.
+        let mut full = false;
         if pids.peek().is_some() {
             // Codex may point this at a shorter per-user path in /tmp.
             // Client::connect also authenticates the connected peer.
@@ -145,27 +247,48 @@ impl Writers {
                 socket = Some(path);
             }
             if let Ok(root) = home.join("sessions").canonicalize() {
-                for p in pids.take(MAX_THREADS) {
-                    writable_files(p.pid, |path, inode| {
-                        if next.len() >= MAX_THREADS
-                            || !path.starts_with(&root)
-                            || path.components().any(|c| c == std::path::Component::ParentDir)
-                        {
+                for (index, p) in pids.enumerate() {
+                    if index == MAX_THREADS {
+                        full = true;
+                        break;
+                    }
+                    let mut first = None;
+                    let mut several = false;
+                    let complete = writable_files(p.pid, |path, inode| {
+                        if !rollout(path, &root) {
                             return;
                         }
-                        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return };
-                        if !name.starts_with("rollout-") || !name.ends_with(".jsonl") || Sanitised::new(name) != name {
+                        if next.len() >= MAX_THREADS && !next.contains_key(path) {
+                            full = true;
                             return;
                         }
-                        let writer = self.files.remove(path).filter(|old| old.inode == inode).unwrap_or(Writer {
+                        several |= first.get_or_insert_with(|| path.to_owned()) != path;
+                        if let Some(w) = next.get_mut(path) {
+                            if w.terminal.as_ref().is_some_and(|t| t.pid != p.pid) {
+                                w.terminal = None;
+                            }
+                            return;
+                        }
+                        let mut writer = self.files.remove(path).filter(|old| old.inode == inode).unwrap_or(Writer {
+                            terminal: None,
                             inode,
                             checked: None,
                             thread: None,
                             title: Title::Pending,
                         });
+                        writer.terminal =
+                            if several { None } else { interactive(p).map(|tty| Terminal { pid: p.pid, tty, inode }) };
                         next.insert(path.to_owned(), writer);
                     });
+                    if let Some(w) = first.filter(|_| several || !complete).and_then(|path| next.get_mut(&path)) {
+                        w.terminal = None;
+                    }
                 }
+            }
+        }
+        if full {
+            for writer in next.values_mut() {
+                writer.terminal = None;
             }
         }
         self.files = next;
@@ -216,6 +339,14 @@ impl Writers {
             rows.push(t.clone());
         }
         self.chat = chat;
+        // A duplicate ID invalidates the association, even with one CLI.
+        let mut terminals: BTreeMap<String, Option<Terminal>> = BTreeMap::new();
+        for w in self.files.values() {
+            let Some(t) = w.thread.as_ref().filter(|_| w.checked.is_some_and(|k| k.inode == w.inode)) else { continue };
+            let target = w.terminal.as_ref().filter(|_| t.cli).cloned();
+            terminals.entry(t.id.to_string()).and_modify(|e| *e = None).or_insert(target);
+        }
+        snapshot.terminals = terminals.into_iter().filter_map(|(id, t)| Some((id, t?))).collect();
         if !rows.is_empty() {
             snapshot.threads = snapshot.threads.iter().cloned().chain(rows).collect();
             snapshot.online = true;
@@ -289,6 +420,9 @@ fn header(file: &File, path: &Path, since: u64) -> Option<Thread> {
         activity: Activity::Idle,
         since,
         completed: false,
+        cli: m["source"] == "cli",
+        // A rollout writer has no app-server control path.
+        direct: false,
     })
 }
 
@@ -548,7 +682,9 @@ mod tests {
         std::fs::write(&path, format!("{meta}\n{}", user("First"))).unwrap();
         let inode = FileKey::of(&path).unwrap().inode;
         let mut writers = Writers::default();
-        writers.files.insert(path.clone(), Writer { inode, checked: None, thread: None, title: Title::Pending });
+        writers
+            .files
+            .insert(path.clone(), Writer { terminal: None, inode, checked: None, thread: None, title: Title::Pending });
         let mut alone = Snapshot::default();
         writers.add_to(&mut alone, None);
         assert_eq!(alone.threads[0].name.as_str(), "First");
@@ -616,5 +752,76 @@ mod tests {
         assert_eq!(step(&mut f, ev(json!({"type":"user_message","message":"Again"}))), Activity::Working);
         assert_eq!(step(&mut f, ev(json!({"type":"task_complete"}))), Activity::Idle);
         assert_eq!(step(&mut f, ev(json!({"type":"task_started"})) + &item("AgentMessage")), Activity::Working);
+    }
+
+    #[test]
+    fn only_a_sole_interactive_terminal_writer_gets_a_terminal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sessions");
+        std::fs::create_dir(&dir).unwrap();
+        let open = |id: &str| {
+            let path = dir.join(format!("rollout-time-{id}.jsonl"));
+            std::fs::write(
+                &path,
+                format!(
+                    "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":\"/w\",\"source\":\"cli\"}}}}\n"
+                ),
+            )
+            .unwrap();
+            (File::options().append(true).open(&path).unwrap(), FileKey::of(&path).unwrap().inode)
+        };
+        let proc = |tty: &str, args: &str| {
+            let comm = "codex".into();
+            let p =
+                ProcessInfo { pid: std::process::id(), ppid: 0, tty: tty.into(), comm, args: args.into(), cpu: 0.0 };
+            ProcessTable::from_procs(vec![p])
+        };
+        let scan = |table: &ProcessTable| {
+            let mut writers = Writers::default();
+            writers.refresh(table, tmp.path());
+            let mut s = Snapshot::default();
+            writers.add_to(&mut s, None);
+            (s.threads.len(), s.terminals)
+        };
+        let (_a, inode) = open("a");
+        let (n, terminals) = scan(&proc("s003", "/opt/bin/codex -m o3 resume --last"));
+        let tty = Sanitised::new("/dev/ttys003");
+        assert_eq!((n, terminals["a"].clone()), (1, Terminal { pid: std::process::id(), tty, inode }));
+        assert_eq!(scan(&proc("s003", "codex --no-daemon fix it")).1.len(), 1);
+        // Still monitored, never targeted: headless, servers, exec, remote.
+        for (tty, args) in [
+            ("??", "codex"),
+            ("", "codex"),
+            ("s003", ""),
+            ("s003", "codex app-server"),
+            ("pts/1", "codex exec hi"),
+            ("s003", "codex --remote ws://h"),
+            ("s003", "codex e resume --last"),
+        ] {
+            assert_eq!(scan(&proc(tty, args)).0, 1);
+            assert!(scan(&proc(tty, args)).1.is_empty(), "{args}");
+        }
+        assert!(scan(&table()).1.is_empty());
+        // A second rollout written by the same PID is ambiguous.
+        let _b = open("b");
+        assert_eq!(scan(&proc("s003", "codex")), (2, BTreeMap::new()));
+    }
+
+    #[test]
+    fn tty_and_foreground_checks_fail_closed() {
+        assert_eq!(tty_path("s003").as_deref(), Some("/dev/ttys003"));
+        assert_eq!(tty_path("ttys003").as_deref(), Some("/dev/ttys003"));
+        assert_eq!(tty_path("pts/7").as_deref(), Some("/dev/pts/7"));
+        for bad in ["", "?", "??", "-", "s", "ttys0a", "pts/../1", "console"] {
+            assert!(tty_path(bad).is_none(), "{bad}");
+        }
+        assert!(foreground("codex s003 42 42\n", "/dev/ttys003"));
+        assert!(foreground("/x/codex ttys003 9 9", "/dev/ttys003"));
+        for bad in ["codex s003 42 43", "node s003 42 42", "codex s004 42 42", "codex s003 -1 -1", "codex s003 42", ""]
+        {
+            assert!(!foreground(bad, "/dev/ttys003"), "{bad}");
+        }
+        let stale = Terminal { pid: std::process::id(), tty: Sanitised::new("/dev/ttys999"), inode: 0 };
+        assert!(stale.verify("a").is_none());
     }
 }

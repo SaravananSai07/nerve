@@ -95,13 +95,18 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, r: &Row, d: &DetailView, spin
 
     let mut composer = vec![Ln::text(x, "─".repeat(usize::from(tw)), ink.dim)];
     match d.compose {
-        _ if r.key.origin == Origin::Codex => {
-            let text = if r.status == Status::Offline {
-                "Disconnected · Last known conversation"
-            } else {
-                "Read-only · Continue in Codex"
+        // A supported local Codex session gets the coordinator's hint,
+        // wrapped so a narrow panel keeps it whole, above the same editor.
+        compose if r.key.origin == Origin::Codex => {
+            let text = match d.codex_hint {
+                Some(hint) => hint,
+                None if r.status == Status::Offline => "Disconnected · Last known conversation",
+                None => "Read-only · Continue in Codex",
             };
-            composer.push(Ln::text(x, text, ink.dim));
+            composer.extend(wrap(text, tw).into_iter().map(|t| Ln::text(x, t, ink.dim)));
+            if let (Some(_), Some(editor)) = (d.codex_hint, compose) {
+                composer.extend(editor.lines(x, tw, 1, (usize::from(area.height) / 3).max(3), ink));
+            }
         }
         // Grows with the prompt up to a third of the panel, then scrolls.
         Some(editor) => composer.extend(editor.lines(x, tw, 1, (usize::from(area.height) / 3).max(3), ink)),
@@ -151,7 +156,8 @@ fn scrolled(body: &[Ln], room: usize, scroll: &Cell<usize>, ink: &Ink, x: u16) -
     }
     out.extend_from_slice(&body[start..end]);
     if s > 0 {
-        out.push(Ln::text(x, "↓ Newer messages. End jumps back.", ink.dim));
+        let unit = if s == 1 { "line" } else { "lines" };
+        out.push(Ln::text(x, format!("↓ {s} {unit} below"), ink.dim));
     }
     out
 }
@@ -214,16 +220,20 @@ const TOOL_RUN: usize = 4;
 
 /// The conversation: › what you typed, ● the reply, · progress, ▸ tool
 /// calls, with a blank line wherever the speaker changes.
-pub(crate) fn transcript(said: &[Said], ink: &Ink, width: u16, expanded: bool) -> Vec<Ln> {
+/// The transcript, and for each message the lines from its start (a run
+/// of tools shares its run's) to the end, before older lines are omitted.
+pub(crate) fn transcript_tails(said: &[Said], ink: &Ink, width: u16, expanded: bool) -> (Vec<Ln>, Vec<usize>) {
     let x = 2;
     let tw = width.saturating_sub(4);
     if said.is_empty() {
-        return vec![Ln::text(x, "No transcript yet.", ink.dim)];
+        return (vec![Ln::text(x, "No transcript yet.", ink.dim)], Vec::new());
     }
     let cols = tw.saturating_sub(2);
     let mut out: Vec<Ln> = Vec::new();
+    let mut starts = Vec::with_capacity(said.len());
     let mut i = 0;
     while i < said.len() {
+        let start = out.len();
         if i > 0 {
             out.push(Ln::new());
         }
@@ -271,6 +281,10 @@ pub(crate) fn transcript(said: &[Said], ink: &Ink, width: u16, expanded: bool) -
                 out.extend(kept.iter().map(|t| tool(t, ink, x + 2, cols)));
             }
         }
+        starts.resize(i, start);
+    }
+    for start in &mut starts {
+        *start = out.len() - *start;
     }
     // Bound the retained layout even for text with thousands of short lines.
     const MAX_LINES: usize = 2048;
@@ -279,7 +293,7 @@ pub(crate) fn transcript(said: &[Said], ink: &Ink, width: u16, expanded: bool) -
         out[0] = Ln::text(x, "Earlier lines omitted", ink.dim);
         out.shrink_to_fit();
     }
-    out
+    (out, starts)
 }
 
 /// `▸ Bash  cargo test`: the tool's name in text, what it ran dim. A
@@ -317,18 +331,28 @@ mod tests {
     use crate::tui::theme::Theme;
 
     fn panel(r: &Row) -> String {
+        panel_with(r, 70, None, None)
+    }
+
+    fn panel_with(
+        r: &Row,
+        width: u16,
+        codex_hint: Option<&'static str>,
+        compose: Option<&crate::tui::editor::Editor>,
+    ) -> String {
         let theme = &Theme::catalog(None)[0];
-        let area = Rect::new(0, 0, 70, 16);
+        let area = Rect::new(0, 0, width, 16);
         let mut buf = Buffer::empty(area);
         let scroll = Cell::new(0);
-        let lines = transcript(&r.tail, &Ink::new(theme), area.width, false);
+        let (lines, _) = transcript_tails(&r.tail, &Ink::new(theme), area.width, false);
         let d = DetailView {
             transcript: Some(&lines),
             scroll: &scroll,
             screen: None,
-            compose: None,
+            compose,
             sending: None,
             can_compose: true,
+            codex_hint,
         };
         render(&mut buf, area, r, &d, 0, &Ink::new(theme));
         (0..area.height)
@@ -372,10 +396,11 @@ mod tests {
             shown(0),
             (vec!["↑ Earlier messages".into(), "15".into(), "16".into(), "17".into(), "18".into(), "19".into()], 0)
         );
+        assert_eq!(shown(1).0.last().unwrap(), "↓ 1 line below");
         let (mid, _) = shown(4);
         assert_eq!(
             (mid.first().unwrap().as_str(), mid[4].as_str(), mid.last().unwrap().as_str()),
-            ("↑ Earlier messages", "15", "↓ Newer messages. End jumps back.")
+            ("↑ Earlier messages", "15", "↓ 4 lines below")
         );
         let (top, s) = shown(usize::MAX);
         assert_eq!(
@@ -383,5 +408,22 @@ mod tests {
             ("0", 6, 15),
             "the top shows the first line, and the scroll is clamped"
         );
+    }
+
+    #[test]
+    fn a_codex_composer_shows_its_hint_over_the_editor_and_stays_read_only_without_one() {
+        use crate::tui::model::{start_row, RowKey};
+        let spec = crate::sync::protocol::StartSpec { session: "c1".into(), dir: "~/app".into(), prompt: "hi".into() };
+        let key = RowKey { origin: Origin::Codex, device: None, id: "c1".into() };
+        let mut r = start_row(key, &spec, Status::Idle, String::new(), 3);
+        r.why = None;
+        let editor = crate::tui::editor::Editor::with_text("keep going", 1000);
+        let hint = "Steering the running turn · x Interrupt";
+        let s = panel_with(&r, 70, Some(hint), Some(&editor));
+        assert!(s.contains(hint) && s.contains("keep going") && !s.contains("Read-only"), "{s}");
+        let s = panel_with(&r, 70, None, Some(&editor));
+        assert!(s.contains("Read-only · Continue in Codex") && !s.contains("keep going"), "{s}");
+        let s = panel_with(&r, 24, Some(hint), None);
+        assert!(s.contains("Steering") && s.contains("x Interrupt"), "a narrow panel wraps the hint: {s}");
     }
 }

@@ -21,10 +21,12 @@ impl App {
     /// text field takes it as typed, one line.
     pub(super) fn paste(&mut self, text: &str) {
         let field = self.ui.dialog.is_some() || self.ui.finding;
+        // A Codex write on its way freezes its draft.
+        let frozen = self.codex_writing();
         let editor = match &mut self.ui.dialog {
             Some(Dialog::Start { step: StartStep::Prompt, prompt, .. }) => Some(prompt),
             Some(_) => None,
-            None => self.ui.compose.as_mut().filter(|_| !self.ui.finding && self.ui.confirm.is_none()),
+            None => self.ui.compose.as_mut().filter(|_| !self.ui.finding && self.ui.confirm.is_none() && !frozen),
         };
         match editor {
             Some(e) => e.insert(text),

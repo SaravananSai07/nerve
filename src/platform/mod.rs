@@ -66,7 +66,20 @@ pub(crate) enum Bridge {
     NoOp,
 }
 
+/// A focus operation that can run on the action worker without taking the
+/// bridge or sharing the Ghostty probe with it.
+pub(crate) type TerminalFocus = fn(&str, u32) -> anyhow::Result<()>;
+
 impl Bridge {
+    pub(crate) fn codex_focus(&self) -> Option<TerminalFocus> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Ghostty(_) => Some(ghostty::focus_codex),
+            Self::Tmux(_) => Some(tmux::focus_codex),
+            Self::NoOp => None,
+        }
+    }
+
     /// The host terminal. `on_own_tab` gets nerve's own tab or pane once
     /// known, possibly from another thread.
     pub(crate) fn detect(on_own_tab: impl FnOnce(BridgeId) + Send + 'static) -> Self {

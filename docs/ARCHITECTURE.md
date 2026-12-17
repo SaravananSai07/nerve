@@ -32,6 +32,7 @@ src/
     claude.rs         Session + background-job discovery, PID/TTY dedup, stop/kill
     codex.rs          Combine live local Codex sources, selected history
     codex/writers.rs  macOS and Linux writable rollouts and bounded event tails
+    codex/actions.rs  Connection-bound Codex input and turn validation
     codex/rpc.rs      Same-user Unix WebSocket, bounded RPC and invalidations
     statusline.rs     `nerve statusline` hook + reader for Claude's own cost/context
     jsonl.rs          Transcript tail → SessionState; token usage; LogEntry
@@ -138,11 +139,20 @@ Use the first visible user prompt from the bounded prefix, falling back to
 an early tail prompt if needed. Keep the title across follow-ups and retain
 an observed server title when falling back to the same writer.
 
+Terminal focus is a separate, local capability. On a process scan keep
+PID, normalized tty and inode only for a one-to-one CLI writer and rollout.
+Require a `cli` header and reject duplicate thread IDs. A server may supply
+the row but cannot by itself supply a terminal. Only on `t`, the action
+worker refreshes the process and writer evidence, reopens the bounded
+header and checks the foreground process group. Match an exact, unique
+tty in nerve's own tmux session, or a tty and foreground PID in Ghostty.
+Never fall back to Claude's folder matching, send keystrokes or signal Codex.
+
 Only a detected or pinned socket enables a second worker. One current-thread
 Tokio runtime observes an existing owner, without a subprocess. The socket file
 and connected peer must belong to the effective user. Sequential RPCs have
 4 s deadlines and 1 MiB frame/message limits. The observer never starts,
-resumes or controls a thread. `thread/loaded/list` (up to 256 IDs) defines
+or resumes a thread. `thread/loaded/list` (up to 256 IDs) defines
 membership, not `thread/list`, saved rollouts, SQLite or process age.
 Skip child threads and `thread_title` helpers, not all ephemeral threads.
 Remember confirmed helper IDs on this connection only, bounded by the
@@ -166,6 +176,17 @@ On transport loss prefer live writers. Otherwise keep offline rows through
 one reconnect attempt in automatic mode, or until reconnection when pinned.
 Reconnect with backoff up to 60 s. Connection epochs start at one; zero
 identifies writer-only fallback so a source change isn't a notification.
+
+The automatic owner exposes a bounded action channel only for the lifetime
+of its connection. The TUI binds a draft or confirmation to that channel and
+thread. The same worker checks the live roster, `thread/read` and the latest
+turn ID and status without items, both at preparation and before a write.
+Require a non-ephemeral user thread with `canAcceptDirectInput`, no helper
+identity and no pending approval or question. No writer, pinned source,
+peer or terminal can authorize input. `turn/steer` and `turn/interrupt`
+name the exact running turn. `turn/start` has no atomic idle guard: a reply
+may join concurrent work. Acknowledgements return over a one-shot channel;
+never retry a lost reply. No new polling or extra server connection.
 
 Two watch channels hold the latest selection and snapshot. Only the open,
 focused Codex panel requests history: on selection, status change and at
@@ -208,6 +229,11 @@ at `refresh_interval_ms`. Claude wakeups coalesce into one slot and the
 worker has a bounded update queue. Only the open panel retains a prepared
 Markdown layout (up to 2,048 lines), keyed by row, content, theme, tool
 expansion and width. Scrolling and spinner frames reuse the layout.
+For the open chat only, retain a hash and a distance from the end for each
+message. Folded tools share an offset. Match the overlapping messages on
+updates to hold the reading position even when the retained tail rolls
+over. Only additions beyond the old window trigger the new-message notice;
+changing a running command's status in place does not.
 
 Watch for crossterm's `try_read`: it spins on `read() == 0` once the tty
 hangs up, which is why `spawn_tty_watchdog` exists. Don't remove it.

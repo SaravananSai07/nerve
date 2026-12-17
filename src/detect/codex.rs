@@ -1,9 +1,14 @@
 //! Observe live local Codex writers and, when available, one app server.
 //! Never start or resume threads or infer liveness from saved history.
+mod actions;
 mod rpc;
 mod writers;
 
 use super::process::ProcessTable;
+#[cfg(test)]
+pub(crate) use actions::{channel, Request};
+pub(crate) use actions::{Command, Controls, Outcome, Target};
+pub(crate) use writers::Terminal;
 use writers::Writers;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -101,6 +106,12 @@ pub(crate) struct Thread {
     pub(crate) since: u64,
     #[serde(skip)]
     pub(crate) completed: bool,
+    /// The rollout was created by the interactive CLI, not exec or a server.
+    #[serde(skip)]
+    pub(crate) cli: bool,
+    /// The owner's metadata allows direct actions on this thread.
+    #[serde(skip)]
+    pub(crate) direct: bool,
 }
 
 fn id(v: &Value) -> Option<String> {
@@ -168,6 +179,8 @@ fn metadata(t: &Value, expected: &str) -> Option<Thread> {
         activity,
         since: t["updatedAt"].as_u64().unwrap_or_else(now_secs),
         completed: false,
+        cli: false,
+        direct: actions::eligible(t),
     })
 }
 
@@ -286,6 +299,10 @@ async fn reconcile(c: &mut Client, old: &Roster, full: bool) -> Result<Roster> {
     Ok(next)
 }
 
+fn first_line(v: &Value) -> &str {
+    v.as_str().unwrap_or_default().lines().next().unwrap_or_default()
+}
+
 /// Only extract explicitly supported visible content. No reasoning, command
 /// output, patches, images, tool arguments or raw protocol dumps.
 fn item(v: &Value, budget: &mut usize) -> Option<Said> {
@@ -293,16 +310,26 @@ fn item(v: &Value, budget: &mut usize) -> Option<Said> {
     if limit < 16 {
         return None;
     }
-    let tool = |label: &str, detail: &Value| {
-        let detail = detail.as_str().unwrap_or_default().lines().next().unwrap_or_default();
-        let failed = matches!(v["status"].as_str(), Some("failed" | "declined"))
-            || v["exitCode"].as_i64().is_some_and(|n| n != 0);
-        let prefix = if failed { "Failed: " } else { "" };
-        let summary = format!("{prefix}{label} {}", text(detail, limit.min(512) - 16));
-        if failed {
-            Said::Failure(summary)
-        } else {
+    let tool = |label: &str, detail: &str| {
+        let status = v["status"].as_str();
+        let exit = v["exitCode"].as_i64().filter(|&n| n != 0);
+        let (prefix, suffix) = match status {
+            Some("declined") => ("Declined: ", String::new()),
+            _ if status == Some("failed") || exit.is_some() => {
+                ("Failed: ", exit.map(|n| format!(" (exit {n})")).unwrap_or_default())
+            }
+            Some("inProgress") => ("", " (running)".into()),
+            _ => ("", String::new()),
+        };
+        // Keep status visible even when shortening a long command.
+        let room = limit.min(512);
+        let overhead = prefix.len() + label.len() + 1 + suffix.len();
+        let detail = text(detail, room.saturating_sub(overhead));
+        let summary = text(&format!("{prefix}{label} {detail}{suffix}"), room).into_string();
+        if prefix.is_empty() {
             Said::Tool(summary)
+        } else {
+            Said::Failure(summary)
         }
     };
     let said = match v["type"].as_str()? {
@@ -335,10 +362,37 @@ fn item(v: &Value, budget: &mut usize) -> Option<Said> {
                 Said::Assistant(body)
             }
         }
-        "commandExecution" => tool("Run", &v["command"]),
-        "fileChange" => tool("Edit", &v["changes"][0]["path"]),
-        "mcpToolCall" => tool("MCP", &v["tool"]),
-        "webSearch" => tool("Search", &v["query"]),
+        "commandExecution" => {
+            // A single clearly typed action reads better than its command;
+            // several, unknown or incomplete ones fall back to the command.
+            let f = |key: &str, a: &Value| field(&a[key], 256);
+            let action = match v["commandActions"].as_array().map(Vec::as_slice) {
+                Some([a]) => match a["type"].as_str() {
+                    Some("read") => f("name", a).or_else(|| f("path", a)).map(|p| ("Read", p.into_string())),
+                    Some("search") => f("query", a).map(|q| match f("path", a) {
+                        Some(p) => ("Search", format!("{q} in {p}")),
+                        None => ("Search", q.into_string()),
+                    }),
+                    Some("listFiles") => f("path", a).map(|p| ("List", p.into_string())),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match action {
+                Some((label, detail)) => tool(label, &detail),
+                None => tool("Run", first_line(&v["command"])),
+            }
+        }
+        "fileChange" => {
+            let paths: BTreeSet<_> = v["changes"].as_array()?.iter().filter_map(|c| c["path"].as_str()).collect();
+            match paths.len() {
+                0 => return None,
+                1 => tool("Edit", paths.first()?.lines().next().unwrap_or_default()),
+                n => tool("Edit", &format!("{n} files")),
+            }
+        }
+        "mcpToolCall" => tool("MCP", first_line(&v["tool"])),
+        "webSearch" => tool("Search", first_line(&v["query"])),
         _ => return None,
     };
     let (Said::You(s) | Said::Assistant(s) | Said::Progress(s) | Said::Tool(s) | Said::Failure(s)) = &said;
@@ -494,9 +548,21 @@ pub(crate) struct Snapshot {
     pub(crate) online: bool,
     pub(crate) epoch: u64,
     pub(crate) chat: Option<(String, Arc<[Said]>)>,
+    /// Local focus candidates only. Never serialized or used to send input.
+    pub(crate) terminals: BTreeMap<String, Terminal>,
+    /// Actions for the one live automatic-socket connection that published
+    /// this snapshot. A reconnect gets a new channel; pinned gets none.
+    pub(crate) controls: Option<actions::Controls>,
 }
 
 impl Snapshot {
+    /// Only while online, on the still-open connection, for a thread whose
+    /// owner metadata allows direct actions.
+    pub(crate) fn controls(&self, id: &str) -> Option<&actions::Controls> {
+        let controls = self.controls.as_ref().filter(|c| self.online && c.open())?;
+        self.threads.iter().any(|t| t.direct && t.id.as_str() == id).then_some(controls)
+    }
+
     pub(crate) fn transcript(&self, key: &str) -> Option<&[Said]> {
         self.chat.as_ref().filter(|(id, _)| id == key).map(|(_, lines)| lines.as_ref())
     }
@@ -516,7 +582,7 @@ pub(super) struct Monitor {
 impl Monitor {
     pub(super) fn new(source: Source) -> Self {
         let observer = match &source {
-            Source::Pinned(path) => Some(Observer::spawn(path.clone())),
+            Source::Pinned(path) => Some(Observer::spawn(path.clone(), false)),
             _ => None,
         };
         Self {
@@ -534,7 +600,7 @@ impl Monitor {
             if self.scanned != Some(table.snapshot_at) {
                 self.scanned = Some(table.snapshot_at);
                 match self.writers.refresh(table, home) {
-                    Some(path) if self.observer.is_none() => self.observer = Some(Observer::spawn(path)),
+                    Some(path) if self.observer.is_none() => self.observer = Some(Observer::spawn(path, true)),
                     None if self.observer.is_some() => {
                         self.observer = None;
                         self.owner = Snapshot::default();
@@ -579,6 +645,10 @@ impl Monitor {
         if !self.owner.online {
             latest.epoch = 0;
         }
+        // Writers can mark a snapshot online; that never enables actions.
+        if !self.owner.online || !matches!(self.source, Source::Auto(_)) {
+            latest.controls = None;
+        }
         if latest == self.sent {
             return None;
         }
@@ -593,7 +663,7 @@ struct Observer {
 }
 
 impl Observer {
-    fn spawn(path: PathBuf) -> Self {
+    fn spawn(path: PathBuf, act: bool) -> Self {
         let (tx, rx) = watch::channel(Snapshot::default());
         let (want, mut selection) = watch::channel(None);
         let result = crate::util::spawn_named("nerve-codex", move || {
@@ -605,12 +675,13 @@ impl Observer {
                     let started = Instant::now();
                     tokio::select! {
                         _ = tx.closed() => break,
-                        _ = observe(&path,&tx,&mut selection,&mut blocked) => (),
+                        _ = observe(&path,&tx,&mut selection,&mut blocked,act) => (),
                     }
                     // Reset only after a connection published a snapshot and
                     // stayed up a while; a slow or flapping server keeps backing off.
                     let was_online = tx.borrow().online;
-                    tx.send_modify(|s| s.online = false);
+                    // That connection's actions die with it, never replayed.
+                    tx.send_modify(|s| (s.online, s.controls) = (false, None));
                     if was_online && started.elapsed() >= Duration::from_secs(10) {
                         backoff = 1;
                     }
@@ -648,8 +719,12 @@ async fn observe(
     tx: &watch::Sender<Snapshot>,
     want: &mut watch::Receiver<Option<String>>,
     blocked: &mut Option<String>,
+    act: bool,
 ) -> Result<()> {
     let mut c = Client::connect(path).await?;
+    // Bound to this connection only: a reconnect never reuses the channel,
+    // so no request outlives it or is replayed.
+    let (controls, mut requests) = act.then(actions::channel).unzip();
     let mut roster = Roster::new();
     // Only the open chat; dropped on any switch, close or metadata change.
     let mut cache = Cache::default();
@@ -694,6 +769,7 @@ async fn observe(
                     s.online = true;
                     if initial {
                         s.epoch += 1;
+                        s.controls = controls.clone();
                     }
                 });
             }
@@ -767,6 +843,22 @@ async fn observe(
         tokio::select! {
             result = c.receive() => { result?; }
             changed = want.changed() => { changed?; want.mark_changed(); }
+            request = async {
+                match requests.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => match request {
+                Some(req) => {
+                    actions::execute(&mut c, &roster, req).await?;
+                    // Refresh after a write, not when opening the editor. A
+                    // continuing turn can still use the small overlap page.
+                    if selected.as_ref().is_some_and(|key| c.dirty.contains(key)) {
+                        fetch_at = Some(Instant::now());
+                    }
+                }
+                None => requests = None,
+            },
             _ = sleep_until(fetch_at.map_or(full_at, |at| at.min(full_at))) => (),
         }
     }
@@ -810,7 +902,7 @@ mod tests {
             "aggregatedOutput":"hidden"}),
                 &mut budget
             ),
-            Some(Said::Failure("Failed: Run cargo test".into()))
+            Some(Said::Failure("Failed: Run cargo test (exit 101)".into()))
         );
         assert_eq!(
             item(&json!({"type":"agentMessage","phase":"commentary","text":"\u{1b}[2JTesting"}), &mut budget),
@@ -831,7 +923,7 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let (snap, mut updates) = watch::channel(Snapshot::default());
         let (select, mut want) = watch::channel(None);
-        let observer = tokio::spawn(async move { observe(&path, &snap, &mut want, &mut None).await });
+        let observer = tokio::spawn(async move { observe(&path, &snap, &mut want, &mut None, false).await });
         let run = async {
             let mut ws = accept_async(listener.accept().await.unwrap().0).await.unwrap();
             macro_rules! send {
@@ -961,7 +1053,7 @@ mod tests {
         for _ in 0..8 {
             poll.push(history(&mut c, "a", &want, &mut cache, true, false).await.unwrap());
         }
-        assert_eq!(poll[0], Some(vec![go.clone(), hi.clone(), Said::Tool("Run cargo test".into())]));
+        assert_eq!(poll[0], Some(vec![go.clone(), hi.clone(), Said::Tool("Run cargo test (running)".into())]));
         assert_eq!(poll[1], Some(vec![go.clone(), hi.clone(), failed.clone()]), "tool changed in place");
         assert_eq!(poll[2], Some(vec![go.clone(), hi, failed, go.clone()]), "equal prompts, no duplicates");
         let n = |s: &str| Said::Assistant(s.into());
@@ -1142,9 +1234,9 @@ mod tests {
         let (_select, mut want) = watch::channel(Some("a".to_owned()));
         let observer = tokio::spawn(async move {
             let mut blocked = None;
-            assert!(observe(&path, &snap, &mut want, &mut blocked).await.is_err());
+            assert!(observe(&path, &snap, &mut want, &mut blocked, false).await.is_err());
             assert_eq!(blocked.as_deref(), Some("a"));
-            observe(&path, &snap, &mut want, &mut blocked).await
+            observe(&path, &snap, &mut want, &mut blocked, false).await
         });
         let run = async {
             let mut ws = hello(&listener).await;
@@ -1373,5 +1465,68 @@ mod tests {
             drop(c);
         };
         timeout(Duration::from_secs(5), async { tokio::join!(server, client) }).await.unwrap();
+    }
+
+    // Shapes from the Codex app-server v2 protocol: status, exitCode,
+    // commandActions and fileChange changes. Output and diffs never show.
+    #[test]
+    fn tool_summaries_use_status_single_actions_and_file_counts() {
+        let mut budget = MAX_CHAT;
+        let mut run = |extra: Value| {
+            let mut v = json!({"type":"commandExecution","command":"cargo test","aggregatedOutput":"secret"});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            item(&v, &mut budget)
+        };
+        let tool = |s: &str| Some(Said::Tool(s.into()));
+        let fail = |s: &str| Some(Said::Failure(s.into()));
+        assert_eq!(run(json!({"status":"inProgress"})), tool("Run cargo test (running)"));
+        assert_eq!(run(json!({"status":"completed","exitCode":0})), tool("Run cargo test"));
+        assert_eq!(run(json!({"status":"failed","exitCode":101})), fail("Failed: Run cargo test (exit 101)"));
+        assert_eq!(run(json!({"status":"declined"})), fail("Declined: Run cargo test"));
+        let read = json!({"type":"read","command":"cat src/a.rs","name":"a.rs","path":"/w/src/a.rs"});
+        assert_eq!(run(json!({"status":"completed","commandActions":[read]})), tool("Read a.rs"));
+        let search = json!({"type":"search","command":"rg foo src","query":"foo\nbar","path":"src"});
+        assert_eq!(run(json!({"commandActions":[search]})), tool("Search foo in src"));
+        let list = json!({"type":"listFiles","command":"ls src","path":"src"});
+        assert_eq!(
+            run(json!({"status":"failed","exitCode":2,"commandActions":[list]})),
+            fail("Failed: List src (exit 2)")
+        );
+        let unclear = [json!([read, list]), json!([{"type":"unknown","path":"x"}]), json!([{"type":"listFiles"}])];
+        for actions in unclear {
+            assert_eq!(run(json!({"commandActions":actions})), tool("Run cargo test"));
+        }
+        let mut edit = |changes: Value| item(&json!({"type":"fileChange","changes":changes}), &mut budget);
+        let one = json!({"path":"src/a.rs","kind":{"type":"update"},"diff":"secret"});
+        assert_eq!(edit(json!([one])), tool("Edit src/a.rs"));
+        assert_eq!(edit(json!([one, one])), tool("Edit src/a.rs"));
+        assert_eq!(edit(json!([one, {"path":"src/b.rs"}])), tool("Edit 2 files"));
+    }
+
+    // Controls need an online snapshot, the still-open connection and a
+    // direct thread; a pinned source or an offline owner never exposes them.
+    #[test]
+    fn controls_only_for_a_live_direct_thread_on_the_automatic_socket() {
+        let (controls, rx) = actions::channel();
+        let mut row = metadata(&json!({"id":"a","status":{"type":"idle"}}), "a").unwrap();
+        row.direct = true;
+        let live = Snapshot { threads: Arc::from([row]), online: true, controls: Some(controls), ..Default::default() };
+        assert!(live.controls("a").is_some() && live.controls("b").is_none());
+        assert!(Snapshot { online: false, ..live.clone() }.controls("a").is_none());
+        let table = ProcessTable::from_procs(Vec::new());
+        let tmp = tempfile::tempdir().unwrap();
+        for source in [Source::Pinned(tmp.path().join("x.sock")), Source::Auto(tmp.path().to_owned())] {
+            let pinned = matches!(source, Source::Pinned(_));
+            let (mut monitor, tx) = owned(tmp.path(), &table);
+            monitor.source = source;
+            tx.send_replace(live.clone());
+            assert_eq!(monitor.update(&table, None).unwrap().controls("a").is_some(), !pinned);
+            if !pinned {
+                tx.send_modify(|s| s.online = false);
+                assert!(monitor.update(&table, None).unwrap().controls.is_none());
+            }
+        }
+        drop(rx);
+        assert!(live.controls("a").is_none(), "closed connection");
     }
 }

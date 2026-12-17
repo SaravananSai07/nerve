@@ -118,8 +118,25 @@ cp /fake/claude-cli /usr/local/bin/claude
 tmux -L t kill-window -t main:nerve
 # Single-instance lock: wait for the old nerve to exit before starting another.
 for _ in $(seq 1 50); do pgrep -x nerve >/dev/null || break; sleep 0.1; done
-tmux -L t new-window -d -n nerve2 "PATH=/tmp/fakebin:\$PATH HOME=$HOME CLAUDE_CONFIG_DIR=$ALT NERVE_CONFIG_DIR=/tmp/nervecfg $NERVE"
+# Two foreground Codex stand-ins in the same folder. Each inherits an
+# open, writable rollout descriptor, as a standalone CLI would.
+export CODEX_HOME=/tmp/codex-home
+mkdir -p "$CODEX_HOME/sessions"; cp /bin/sleep /tmp/bin/codex
+for id in firstwriter secondwriter; do
+  file="$CODEX_HOME/sessions/rollout-t-$id.jsonl"
+  printf '{"type":"session_meta","payload":{"source":"cli","id":"%s","cwd":"/work/shared"}}\n' "$id" > "$file"
+  printf '{"type":"event_msg","payload":{"type":"user_message","message":"%s"}}\n' "$id" >> "$file"
+  tmux -L t new-window -d -n "$id" "exec 3>>$file; exec /tmp/bin/codex 600"
+done
+tmux -L t new-window -d -n nerve2 "CODEX_HOME=$CODEX_HOME PATH=/tmp/fakebin:\$PATH HOME=$HOME CLAUDE_CONFIG_DIR=$ALT NERVE_CONFIG_DIR=/tmp/nervecfg $NERVE"
 sleep 2
+tmux -L t select-window -t main:nerve2
+tmux -L t send-keys -t main:nerve2 / secondwriter Enter; sleep 0.5
+tmux -L t send-keys -t main:nerve2 t; sleep 1
+active_window() { tmux -L t display-message -p -t main: '#{window_name}'; }
+check "t follows the exact Codex writer, not the shared cwd" '[ "$(active_window)" = secondwriter ]'
+tmux -L t select-window -t main:nerve2
+tmux -L t send-keys -t main:nerve2 '!'; sleep 0.3
 tmux -L t send-keys -t main:nerve2 / ; sleep 0.3; tmux -L t send-keys -t main:nerve2 "bg job" Enter; sleep 0.8
 tmux -L t send-keys -t main:nerve2 t; sleep 1.5
 check "t ran 'claude attach abcd1234' in a split" "grep -q 'attach abcd1234' /tmp/claude-cli.log 2>/dev/null"

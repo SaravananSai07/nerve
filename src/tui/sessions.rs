@@ -177,7 +177,12 @@ fn answer_lines(r: &Row, v: &View, ink: &Ink, w: u16) -> Vec<Ln> {
         return vec![Ln::text(6, sending, ink.dim)];
     }
     if r.key.origin == Origin::Codex {
-        return vec![Ln::text(6, format!("{} · Review in Codex (read-only here)", r.status.word()), ink.dim)];
+        let line = if v.detail.codex_hint.is_some() {
+            r.status.word().to_string()
+        } else {
+            format!("{} · Review in Codex (read-only here)", r.status.word())
+        };
+        return vec![Ln::text(6, line, ink.dim)];
     }
     match &r.ask {
         Some(ask) => {
@@ -367,6 +372,7 @@ mod tests {
                 compose: None,
                 sending: None,
                 can_compose: false,
+                codex_hint: None,
             },
             body: Body::Sessions,
             footer: Footer::Hints(vec![("q", "Quit".into())]),
