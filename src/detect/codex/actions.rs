@@ -1,6 +1,7 @@
 //! Direct input to the user's own loaded Codex thread through its owner.
 //! Every action re-reads the thread and acts only on the exact turn the user
-//! saw: steer or interrupt a running turn, or start one on an idle thread.
+//! saw: steer or interrupt a running turn, start one on an idle thread, or
+//! rename the thread.
 //! Send is explicit: if work starts in a race after the last check, a
 //! started turn may join it. Lost acknowledgements are never retried.
 use std::time::Duration;
@@ -15,6 +16,8 @@ use super::{helper, id, Activity, Roster, MAX_TEXT};
 
 /// A request not picked up within this long is stale: the user moved on.
 const QUEUED: Duration = Duration::from_secs(5);
+/// Longest thread name, in bytes, that a rename sends.
+const MAX_NAME: usize = 240;
 
 /// The latest turn of a thread: running if `working`, else finished.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +36,7 @@ pub(crate) enum Command {
     },
     Send(Target, String),
     Interrupt(Target),
+    Rename(Target, String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +44,7 @@ pub(crate) enum Outcome {
     Ready(Target),
     Sent,
     Interrupted,
+    Renamed,
     /// Definitely not done: nothing was written, or the server rejected it.
     Refused,
     /// The write may or may not have happened.
@@ -139,49 +144,47 @@ async fn check(c: &mut Client, roster: &Roster, key: &str, working: bool) -> Res
 }
 
 /// Writes only after the target matches again, and at most once.
-async fn write(
-    c: &mut Client,
-    roster: &Roster,
-    target: Target,
-    text: Option<String>,
-    reply: &oneshot::Sender<Outcome>,
-) -> Result<Outcome> {
-    if text.as_ref().is_some_and(|s| s.trim().is_empty() || s.len() > MAX_TEXT) || (text.is_none() && !target.working) {
-        return Ok(Outcome::Refused);
-    }
+async fn write(c: &mut Client, roster: &Roster, command: Command, reply: &oneshot::Sender<Outcome>) -> Result<Outcome> {
+    let (target, text) = match &command {
+        Command::Send(t, text) if !text.trim().is_empty() && text.len() <= MAX_TEXT => (t, text.as_str()),
+        Command::Interrupt(t) if t.working => (t, ""),
+        Command::Rename(t, name) if valid_name(name.trim()) => (t, name.trim()),
+        _ => return Ok(Outcome::Refused),
+    };
     // Do not write for a requester who has gone away meanwhile.
-    if check(c, roster, &target.id, target.working).await?.as_ref() != Some(&target) || reply.is_closed() {
+    if check(c, roster, &target.id, target.working).await?.as_ref() != Some(target) || reply.is_closed() {
         return Ok(Outcome::Refused);
     }
     let (key, turn) = (target.id.as_str(), target.turn.as_str());
-    let (method, params) = match &text {
-        None => ("turn/interrupt", json!({"threadId":key,"turnId":turn})),
-        Some(text) => {
-            let input = json!([{"type":"text","text":text}]);
-            match target.working {
-                true => ("turn/steer", json!({"threadId":key,"expectedTurnId":turn,"input":input})),
-                false => ("turn/start", json!({"threadId":key,"input":input})),
-            }
-        }
+    let input = json!([{"type":"text","text":text}]);
+    let (method, params) = match (&command, target.working) {
+        (Command::Interrupt(_), _) => ("turn/interrupt", json!({"threadId":key,"turnId":turn})),
+        (Command::Rename(..), _) => ("thread/name/set", json!({"threadId":key,"name":text})),
+        (_, true) => ("turn/steer", json!({"threadId":key,"expectedTurnId":turn,"input":input})),
+        (_, false) => ("turn/start", json!({"threadId":key,"input":input})),
     };
     // Whatever happens next, the thread's state must be read again.
     c.dirty.insert(key.to_owned());
     let Some(result) = c.call(method, params).await? else {
         return Ok(if c.error.is_some() { Outcome::Refused } else { Outcome::Unknown });
     };
-    let confirmed = match (&text, target.working) {
-        (None, _) => result.as_object().is_some_and(|o| o.is_empty()),
-        (Some(_), true) => result["turnId"] == turn,
-        (Some(_), false) => {
-            let new = &result["turn"]["id"];
-            id(new).is_some_and(|n| *new == n.as_str() && n != turn)
-        }
-    };
-    Ok(match (confirmed, text) {
-        (false, _) => Outcome::Unknown,
-        (true, None) => Outcome::Interrupted,
-        (true, Some(_)) => Outcome::Sent,
+    let empty = result.as_object().is_some_and(|o| o.is_empty());
+    let new = &result["turn"]["id"];
+    Ok(match (&command, target.working) {
+        (Command::Interrupt(_), _) if empty => Outcome::Interrupted,
+        (Command::Rename(..), _) if empty => Outcome::Renamed,
+        (Command::Send(..), true) if result["turnId"] == turn => Outcome::Sent,
+        (Command::Send(..), false) if id(new).is_some_and(|n| *new == n.as_str() && n != turn) => Outcome::Sent,
+        _ => Outcome::Unknown,
     })
+}
+
+/// A trimmed name the owner can store and the TUI can show unchanged.
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME
+        && !name.chars().any(char::is_control)
+        && crate::util::sanitize::clean(name) == name
 }
 
 /// Runs one request on the observer's connection. Transport errors
@@ -198,8 +201,7 @@ pub(crate) async fn execute(c: &mut Client, roster: &Roster, req: Request) -> Re
             Command::Prepare { id, working } => {
                 check(c, roster, &id, working).await?.map_or(Outcome::Refused, Outcome::Ready)
             }
-            Command::Send(target, text) => write(c, roster, target, Some(text), &reply).await?,
-            Command::Interrupt(target) => write(c, roster, target, None, &reply).await?,
+            command => write(c, roster, command, &reply).await?,
         }
     };
     let _ = reply.send(outcome);
@@ -318,6 +320,9 @@ mod tests {
             }
             look(&mut ws, busy(), Some(("t3", "inProgress"))).await;
             answer(&mut ws, "turn/interrupt", "result", json!({})).await;
+            look(&mut ws, busy(), Some(("t3", "inProgress"))).await;
+            let name = answer(&mut ws, "thread/name/set", "result", json!({})).await;
+            assert_eq!(name, json!({"threadId":"a","name":"New name"}));
             // Simulate the owner disappearing after reading a write, before acknowledging it.
             look(&mut ws, busy(), Some(("t3", "inProgress"))).await;
             let frame = ws.next().await.unwrap().unwrap();
@@ -368,6 +373,15 @@ mod tests {
                 c.dirty.clear();
             }
             assert_eq!(run(&mut c, &roster, Command::Interrupt(t3.clone()), now).await, Some(Outcome::Interrupted));
+            c.dirty.clear();
+            let long = "x".repeat(MAX_NAME + 1);
+            for bad in [" ", "a\nb", "a\tb", "\x1b[31mred", "a\u{9b}b", long.as_str()] {
+                let cmd = Command::Rename(t3.clone(), bad.into());
+                assert_eq!(run(&mut c, &roster, cmd, now).await, Some(Outcome::Refused), "{bad:?}");
+            }
+            let rename = Command::Rename(t3.clone(), "  New name \n".into());
+            assert_eq!(run(&mut c, &roster, rename, now).await, Some(Outcome::Renamed));
+            assert!(c.dirty.contains("a"));
             c.dirty.clear();
             let reply = controls.request(send(&t3, "once".into())).unwrap();
             assert!(execute(&mut c, &roster, rx.recv().await.unwrap()).await.is_err());

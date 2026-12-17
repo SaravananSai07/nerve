@@ -17,13 +17,22 @@ use crate::tui::editor::{Edit, Editor};
 use crate::tui::model::{Band, Origin, RowKey, Status};
 use crate::tui::Footer;
 
-/// A reply or interrupt bound to one Codex session and one connection.
-/// `target` without `wait` is ready; with it, a write is on its way.
+/// What a Codex box does once its turn is known.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Act {
+    Reply,
+    /// Renames the thread, from a one-line name.
+    Rename,
+    /// Interrupts the turn, confirmed with y.
+    Interrupt,
+}
+
+/// A reply, rename or interrupt bound to one Codex session and one
+/// connection. `target` without `wait` is ready; with it, a write is on its way.
 pub(super) struct Codex {
     key: RowKey,
     controls: codex::Controls,
-    /// An interrupt, confirmed with y, rather than a reply.
-    stop: bool,
+    act: Act,
     target: Option<Target>,
     wait: Option<oneshot::Receiver<Outcome>>,
     queued: Instant,
@@ -47,6 +56,15 @@ impl Codex {
 
 const IDLE_HINT: &str = "Reply · Can run in the background or join new work";
 const STEER_HINT: &str = "Steer · Adds to the current turn";
+const RENAME_HINT: &str = "Rename · One line, up to 240 bytes";
+
+/// The name to give a Codex thread: one clean, trimmed, nonempty line
+/// accepted by the same validator as the worker.
+fn codex_name(text: &str) -> Option<String> {
+    let name = crate::util::sanitize::clean(text);
+    let name = name.trim();
+    codex::valid_name(name).then(|| name.to_owned())
+}
 
 /// Lines one wheel notch scrolls the transcript.
 pub(super) const WHEEL: usize = 3;
@@ -83,7 +101,7 @@ impl App {
                 KeyCode::Char('r') if failed => return self.retry_start(&key),
                 KeyCode::Char('e') if failed => return self.edit_start(&key),
                 KeyCode::Char('x') if failed => return self.dismiss_start(&key),
-                KeyCode::Char('1'..='9' | 'i' | 'n' | 'p' | 't' | 'x' | 'r' | 'P' | 'H') => {
+                KeyCode::Char('1'..='9' | 'i' | 'n' | 'p' | 't' | 'x' | 'r' | 'R' | 'P' | 'H') => {
                     return self.say(if failed {
                         "It didn't start: r retries it, e edits the prompt, x dismisses it."
                     } else {
@@ -93,15 +111,18 @@ impl App {
                 _ => {}
             }
         }
-        if matches!(code, KeyCode::Char('r' | 'i' | 'x'))
-            && self
-                .cur_row()
-                .is_some_and(|r| r.key.origin == Origin::Codex && self.observed.controls(&r.key.id).is_some())
-        {
-            return self.codex_start(code == KeyCode::Char('x'));
+        if let Some(row) = self.cur_row().filter(|r| r.key.origin == Origin::Codex && r.is_local()) {
+            if self.observed.controls(&row.key.id).is_some() {
+                match code {
+                    KeyCode::Char('r' | 'i') => return self.codex_start(Act::Reply),
+                    KeyCode::Char('R') => return self.codex_start(Act::Rename),
+                    KeyCode::Char('x') => return self.codex_start(Act::Interrupt),
+                    _ => {}
+                }
+            }
         }
         if self.cur_row().is_some_and(|r| r.key.origin != Origin::Claude)
-            && matches!(code, KeyCode::Char('1'..='9' | 'i' | 'n' | 'p' | 'x' | 'r' | 'P' | 'H'))
+            && matches!(code, KeyCode::Char('1'..='9' | 'i' | 'n' | 'p' | 'x' | 'r' | 'R' | 'P' | 'H'))
         {
             return self.say("Read-only here. Continue in the original session.");
         }
@@ -249,12 +270,12 @@ impl App {
         }
     }
 
-    /// r, i or x on a Codex session this connection may act on: check its
-    /// turn first, holding this connection for everything that follows.
-    fn codex_start(&mut self, stop: bool) {
+    /// r, i, x or R on a Codex session this connection may act on: check
+    /// its turn first, holding this connection for everything that follows.
+    fn codex_start(&mut self, act: Act) {
         let Some(row) = self.cur_row() else { return };
         let (key, working) = (row.key.clone(), row.status == Status::Working);
-        if stop && !working {
+        if act == Act::Interrupt && !working {
             return self.say("Not working now. Nothing to interrupt.");
         }
         let Some(controls) = self.observed.controls(&key.id).cloned() else { return };
@@ -262,11 +283,11 @@ impl App {
             return self.say("Codex is busy. Try again.");
         };
         self.ui.codex =
-            Some(Codex { key, controls, stop, target: None, wait: Some(rx), queued: Instant::now(), note: None });
+            Some(Codex { key, controls, act, target: None, wait: Some(rx), queued: Instant::now(), note: None });
         self.ui.toast = None;
         self.ui.codex_notice = None;
         self.ui.open = true;
-        if !stop {
+        if act != Act::Interrupt {
             self.ui.compose = Some(Editor::new(COMPOSE_MAX));
         }
     }
@@ -301,7 +322,7 @@ impl App {
         if waiting && c.target.is_some() {
             return;
         }
-        if c.stop {
+        if c.act == Act::Interrupt {
             if !c.available(&self.observed) {
                 self.ui.codex = None;
                 return self.say("Codex changed. Interrupt cancelled.");
@@ -329,6 +350,13 @@ impl App {
         }
         match &c.target {
             _ if waiting => self.say("Still checking Codex. Send once it's ready."),
+            Some(t) if c.act == Act::Rename => match codex_name(editor.text()) {
+                Some(name) => {
+                    let cmd = Command::Rename(t.clone(), name);
+                    self.codex_ask(cmd);
+                }
+                None => self.say("A name is one line, up to 240 bytes. Nothing sent."),
+            },
             Some(t) => {
                 let cmd = Command::Send(t.clone(), editor.text().to_owned());
                 self.codex_ask(cmd);
@@ -356,27 +384,37 @@ impl App {
         };
         let Some(mut c) = self.ui.codex.take() else { return false };
         c.wait = None;
+        let stop = c.act == Act::Interrupt;
         let (done, msg) = match (outcome, c.target.take()) {
-            (Outcome::Ready(t), None) if t.id == c.key.id && (t.working || !c.stop) => {
+            (Outcome::Ready(t), None) if t.id == c.key.id && (t.working || !stop) => {
                 c.target = Some(t);
                 self.ui.codex = Some(c);
                 return true;
             }
-            (Outcome::Sent, Some(t)) if !c.stop => {
+            (Outcome::Sent, Some(t)) if c.act == Act::Reply => {
                 (true, if t.working { "Steer accepted · May appear when the turn ends" } else { "Sent." })
             }
-            (Outcome::Interrupted, Some(_)) if c.stop => (true, "Interrupted."),
-            (_, None) if c.stop => (true, "Couldn't verify the turn. No interrupt sent."),
+            (Outcome::Renamed, Some(_)) if c.act == Act::Rename => (true, "Renamed."),
+            (Outcome::Interrupted, Some(_)) if stop => (true, "Interrupted."),
+            (_, None) if stop => (true, "Couldn't verify the turn. No interrupt sent."),
             (_, None) => {
                 c.note = Some("Not ready · Draft kept · ↵ checks again");
                 (false, "Couldn't verify the turn. Nothing sent.")
             }
-            (Outcome::Refused, _) if c.stop => (true, "Turn changed or interrupt refused."),
+            (Outcome::Refused, _) if stop => (true, "Turn changed or interrupt refused."),
+            (Outcome::Refused, _) if c.act == Act::Rename => {
+                c.note = Some("Not renamed · Name kept · ↵ checks again");
+                (false, "Not renamed. Check the session before trying again.")
+            }
             (Outcome::Refused, _) => {
                 c.note = Some("Not sent · Draft kept · ↵ checks again");
                 (false, "Not sent. Check the turn before trying again.")
             }
-            _ if c.stop => (true, "No clear answer from Codex. Check whether it stopped."),
+            _ if stop => (true, "No clear answer from Codex. Check whether it stopped."),
+            _ if c.act == Act::Rename => {
+                c.note = Some("No clear answer · Check the name before renaming · ↵ checks again");
+                (false, "No clear answer from Codex. Name kept.")
+            }
             _ => {
                 c.note = Some("No clear answer · Check before resending · ↵ checks again");
                 (false, "No clear answer from Codex. Draft kept.")
@@ -394,19 +432,23 @@ impl App {
 
     /// The Codex panel's line about replying, or None where it is read-only.
     pub(super) fn codex_hint(&self) -> Option<&'static str> {
-        let row = self.cur_row().filter(|r| r.key.origin == Origin::Codex)?;
+        let row = self.cur_row().filter(|r| r.is_local() && r.key.origin == Origin::Codex)?;
         let Some(c) = self.ui.codex.as_ref().filter(|c| c.key == row.key) else {
             self.observed.controls(&row.key.id)?;
             return Some(if row.status == Status::Working { STEER_HINT } else { IDLE_HINT });
         };
+        let (stop, rename) = (c.act == Act::Interrupt, c.act == Act::Rename);
         Some(match (&c.target, c.wait.is_some()) {
-            (Some(_), true) if c.stop => "Interrupting…",
+            (Some(_), true) if stop => "Interrupting…",
+            (Some(_), true) if rename => "Renaming…",
             (Some(_), true) => "Sending…",
-            _ if !c.available(&self.observed) && c.stop => "Turn unavailable · Esc cancels",
+            _ if !c.available(&self.observed) && stop => "Turn unavailable · Esc cancels",
             _ if !c.available(&self.observed) => "Input unavailable · Ctrl+Y copies draft · Esc closes",
-            (None, true) if c.stop => "Checking the current turn…",
+            (None, true) if stop => "Checking the current turn…",
+            (None, true) if rename => "Checking Codex · Rename: one line, up to 240 bytes",
             (None, true) => "Checking Codex · Type now, send once ready",
-            (Some(_), false) if c.stop => "Interrupt the current turn? y confirms",
+            (Some(_), false) if stop => "Interrupt the current turn? y confirms",
+            (Some(_), false) if rename => RENAME_HINT,
             (Some(t), false) => {
                 if t.working {
                     STEER_HINT
@@ -420,11 +462,9 @@ impl App {
 
     /// The y question once an interrupt's turn is known.
     pub(super) fn codex_confirm(&self) -> Option<Footer> {
-        let c = self
-            .ui
-            .codex
-            .as_ref()
-            .filter(|c| c.stop && c.target.is_some() && c.wait.is_none() && c.available(&self.observed))?;
+        let c = self.ui.codex.as_ref().filter(|c| {
+            c.act == Act::Interrupt && c.target.is_some() && c.wait.is_none() && c.available(&self.observed)
+        })?;
         let name = self.row(&c.key).map_or("this session", |r| r.title.as_str());
         Some(Footer::Confirm {
             text: format!("Interrupt {name}?"),
@@ -687,8 +727,10 @@ impl App {
         if let Some(c) = &self.ui.codex {
             return match (&c.target, c.wait.is_some()) {
                 (Some(_), true) => Vec::new(),
-                _ if c.stop => vec![h("Esc", "Cancel")],
+                _ if c.act == Act::Interrupt => vec![h("Esc", "Cancel")],
                 _ if !c.available(&self.observed) => vec![h("Ctrl+Y", "Copy draft"), h("Esc", "Close")],
+                (Some(_), false) if c.act == Act::Rename => vec![h("↵", "Rename"), h("Esc", "Cancel")],
+                (None, true) if c.act == Act::Rename => vec![h("Esc", "Cancel")],
                 (Some(t), false) => {
                     vec![h("↵", if t.working { "Steer" } else { "Send" }), h("⌥↵", "New line"), h("Esc", "Cancel")]
                 }
@@ -733,12 +775,13 @@ impl App {
             {
                 v.push(h("t", "Terminal"));
             }
-            if self.observed.controls(&row.key.id).is_some() {
+            if row.is_local() && self.observed.controls(&row.key.id).is_some() {
                 let working = row.status == Status::Working;
                 v.push(h("r", if working { "Steer" } else { "Reply" }));
                 if working {
                     v.push(h("x", "Interrupt"));
                 }
+                v.push(h("R", "Rename"));
             }
             v.extend([h("f", "Agent"), h("/", "Find")]);
             if self.ui.open {
@@ -908,6 +951,53 @@ mod tests {
         app.land("laptop/s1");
         app.rebuild();
         assert!(app.ui.codex.is_none() && app.ui.compose.is_none());
+    }
+
+    #[test]
+    fn a_codex_name_is_one_clean_line_of_240_bytes() {
+        assert_eq!(codex_name("  Fix \x1b[31mtests  ").as_deref(), Some("Fix tests"));
+        assert_eq!(codex_name(&"é".repeat(120)).map(|n| n.len()), Some(240));
+        assert!(codex_name(&"a".repeat(241)).is_none());
+        assert!(codex_name("a\nb").is_none() && codex_name(" \t ").is_none());
+    }
+
+    #[test]
+    fn a_codex_rename_checks_its_turn_and_keeps_the_name_on_failure() {
+        let (mut app, mut rx) = codex_app(false);
+        assert!(app.sessions_hints().iter().any(|(k, _)| *k == "R"));
+        key(&mut app, KeyCode::Char('R'));
+        assert!(app.codex_hint().unwrap().contains("240 bytes"));
+        app.paste("a\nb");
+        answer(&mut app, &mut rx, Outcome::Ready(turn(false)));
+        assert_eq!(app.codex_hint(), Some(RENAME_HINT));
+        key(&mut app, KeyCode::Enter);
+        assert!(rx.is_empty() && app.toast_text().contains("240 bytes"), "an invalid name is never sent");
+        let editor = app.ui.compose.as_mut().unwrap();
+        editor.take();
+        editor.insert(" Ship it ");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(answer(&mut app, &mut rx, Outcome::Refused), Command::Rename(turn(false), "Ship it".into()));
+        assert!(rx.is_empty(), "no retry");
+        assert_eq!(app.ui.compose.as_ref().map(Editor::text), Some(" Ship it "), "name kept");
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(answer(&mut app, &mut rx, Outcome::Ready(turn(false))), Command::Prepare { .. }));
+        key(&mut app, KeyCode::Enter);
+        answer(&mut app, &mut rx, Outcome::Renamed);
+        assert!(app.ui.codex.is_none() && app.ui.compose.is_none());
+        assert_eq!(app.notice(Instant::now()), Some("Renamed."));
+    }
+
+    #[test]
+    fn remote_codex_cannot_act_on_a_local_thread_with_the_same_id() {
+        let (mut app, rx) = codex_app(false);
+        app.rows[0].key.device = Some("studio".into());
+        app.ui.cur = Some(app.rows[0].key.clone());
+        for k in ['R', 'r', 'i', 'x', 't'] {
+            app.sessions_key(KeyCode::Char(k));
+            assert!(rx.is_empty() && app.ui.codex.is_none());
+        }
+        assert!(app.codex_hint().is_none());
+        assert!(!app.sessions_hints().iter().any(|(k, _)| matches!(*k, "R" | "r" | "x" | "i" | "t")));
     }
 
     #[test]

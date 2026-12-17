@@ -217,7 +217,7 @@ pub(crate) const KEYS: &[(&str, &str)] = &[
     ("p", "Keep private"),
     ("t", "Jump to its terminal"),
     ("x", "Stop it, or interrupt Codex (y)"),
-    ("r", "Rename (Claude)"),
+    ("r  R", "Rename (Claude / local Codex)"),
     ("P", "Capture its screen"),
     ("H", "Hand it to another device"),
     ("s", "Start Claude on a device"),
@@ -744,7 +744,8 @@ mod tests {
                 && s.contains("Copy the title or selection")
                 && s.contains("Select; drag text, then c")
                 && s.contains("Back, or clear a selection")
-                && s.contains("Connect a device (Settings)"),
+                && s.contains("Connect a device (Settings)")
+                && s.contains("Rename (Claude / local Codex)"),
             "{s}"
         );
     }

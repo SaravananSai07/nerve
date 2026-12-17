@@ -86,6 +86,12 @@ uncertain delivery, check the conversation before resending: nerve never
 replays a write on reconnect. `Ctrl+Y` copies the current draft before you
 close it with `Esc`. After a refusal, `Enter` checks the current turn again
 before a second `Enter` sends. A changed connection requires a new composer.
+`R` renames a directly interactive conversation. Enter a single line of up
+to 240 bytes and confirm with Enter. This changes the actual Codex name;
+it doesn't submit a prompt. Approvals and questions belong to the client
+that received them. Queue management needs experimental API support. Use
+Codex for those actions.
+
 Codex can acknowledge a steer before it appears in the transcript, sometimes
 only showing the text when the turn ends.
 

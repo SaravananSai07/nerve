@@ -7,7 +7,7 @@ mod writers;
 use super::process::ProcessTable;
 #[cfg(test)]
 pub(crate) use actions::{channel, Request};
-pub(crate) use actions::{Command, Controls, Outcome, Target};
+pub(crate) use actions::{valid_name, Command, Controls, Outcome, Target};
 pub(crate) use writers::Terminal;
 use writers::Writers;
 

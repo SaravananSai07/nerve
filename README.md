@@ -58,6 +58,7 @@ turn, not the Codex process. A reply can run in the background even after
 the original terminal closes. If work starts at the instant you send a
 reply, Codex can add it to that work instead of starting a separate turn.
 
+Use **`R` Rename** to change the title in Codex without starting a turn.
 Answer questions and permissions in Codex itself. Standalone writers,
 pinned servers and sessions without verified direct input stay read-only.
 Nerve never syncs Codex conversations or notifications to other devices;
@@ -95,6 +96,7 @@ shortcuts. It never changes your tmux settings.
 | `t` | Jump to a verified Codex terminal, a Claude terminal tab, the Claude app, or `claude attach` for a background job (a tmux split, else copied to the clipboard) |
 | `x` | Interrupt a Codex turn (`y` confirms). Stop Claude: SIGTERM for a terminal session, `claude stop` for a background job (`y` confirms, any other key cancels) |
 | `r` | Reply or steer on Codex; rename a Claude session |
+| `R` | Rename an eligible local Codex conversation |
 | `P` | Capture its terminal screen into the panel (Ghostty, tmux) |
 | `H` | Hand it to another device |
 | `s` | Start a session on any device: pick the device, a folder there and the prompt |
