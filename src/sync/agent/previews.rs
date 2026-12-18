@@ -1,4 +1,4 @@
-//! Read-only Codex previews for peers, opt-in (`share_codex`). The
+//! Shared preview limits and sanitisation, plus the Codex snapshot path. The
 //! sync worker encodes its live snapshot for local IPC; the agent
 //! treats those bytes as untrusted, keeps them briefly and rechecks the
 //! current policy each time it publishes. Peers get names, a project
@@ -11,19 +11,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::detect::codex::Snapshot;
 use crate::state::session::Said;
-use crate::sync::fleet::{self, CodexShare, Fleet};
-use crate::sync::protocol::{CodexPreview, MAX_PREVIEWS as MAX_SESSIONS, TAIL_LINES};
+use crate::sync::fleet::{self, Fleet, Share};
+use crate::sync::protocol::{SessionPreview, MAX_PREVIEWS as MAX_SESSIONS, TAIL_LINES};
 use crate::util::sanitize::Sanitised;
 
 const MAX_BYTES: usize = 16 * 1024;
-const MAX_ID: usize = 128;
-const MAX_NAME: usize = 240;
-const MAX_PROJECT: usize = 128;
+pub(super) const MAX_ID: usize = 128;
+pub(super) const MAX_NAME: usize = 240;
+pub(super) const MAX_PROJECT: usize = 128;
 const MAX_CWD: usize = 4096;
-const MAX_LINE: usize = 240;
+pub(super) const MAX_LINE: usize = 240;
 const TTL: Duration = Duration::from_secs(25);
-const YOU: &str = "› ";
-const ASSISTANT: &str = "● ";
+pub(super) const YOU: &str = "› ";
+pub(super) const ASSISTANT: &str = "● ";
 
 /// One shared immutable snapshot, refreshed only while the TUI is live.
 /// Consume it at scan cadence. A paused or closed viewer cannot keep an
@@ -86,7 +86,7 @@ async fn send(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[derive(Serialize, Deserialize)]
 struct Record {
     cwd: String,
-    preview: CodexPreview,
+    preview: SessionPreview,
 }
 
 // The service and viewer reload independently. Never reuse a batch
@@ -123,16 +123,16 @@ impl Previews {
 
     /// What peers may see under the current policy: nothing when off,
     /// stale or private; no tail unless messages are shared.
-    pub(in crate::sync) fn visible(&self, fleet: &Fleet) -> Vec<CodexPreview> {
+    pub(in crate::sync) fn visible(&self, fleet: &Fleet) -> Vec<SessionPreview> {
         let Some((at, stamp, rows)) = &self.latest else { return Vec::new() };
-        if matches!(fleet.share_codex, CodexShare::Off) || at.elapsed() > TTL || *stamp != policy(fleet) {
+        if matches!(fleet.share_codex, Share::Off) || at.elapsed() > TTL || *stamp != policy(fleet) {
             return Vec::new();
         }
         rows.iter()
             .filter(|r| !private(fleet, &r.preview.id, Path::new(&r.cwd)))
             .map(|r| {
                 let mut p = r.preview.clone();
-                if !matches!(fleet.share_codex, CodexShare::Messages) {
+                if !matches!(fleet.share_codex, Share::Messages) {
                     p.tail.clear();
                 }
                 p
@@ -146,7 +146,7 @@ impl Previews {
 /// when there are private folders, and skips a session it cannot resolve.
 fn encode(snapshot: &Snapshot, fleet: &Fleet) -> Vec<u8> {
     let mut out: Vec<Record> = Vec::new();
-    if !matches!(fleet.share_codex, CodexShare::Off) && snapshot.online {
+    if !matches!(fleet.share_codex, Share::Off) && snapshot.online {
         // Relative entries match nothing; never resolve them against our cwd.
         let roots: Option<Vec<String>> = (!fleet.private.is_empty()).then(|| {
             fleet
@@ -174,10 +174,10 @@ fn encode(snapshot: &Snapshot, fleet: &Fleet) -> Vec<u8> {
                 }
             }
             let tail = match snapshot.transcript(id) {
-                Some(lines) if matches!(fleet.share_codex, CodexShare::Messages) => tail(lines),
+                Some(lines) if matches!(fleet.share_codex, Share::Messages) => tail(lines),
                 _ => Vec::new(),
             };
-            let preview = CodexPreview {
+            let preview = SessionPreview {
                 id: id.to_owned(),
                 name: if t.named {
                     t.name.as_str().to_owned()
@@ -224,7 +224,7 @@ fn tail(lines: &[Said]) -> Vec<String> {
 
 /// Bound and sanitise one row, deriving the project from the cwd. Both
 /// sides run it, so only these fields, in these shapes, survive.
-fn clean(cwd: String, p: CodexPreview) -> Option<Record> {
+fn clean(cwd: String, p: SessionPreview) -> Option<Record> {
     if !valid_id(&p.id) || !valid_cwd(&cwd) {
         return None;
     }
@@ -237,7 +237,7 @@ fn clean(cwd: String, p: CodexPreview) -> Option<Record> {
         .filter(|l| l.len() > YOU.len())
         .collect();
     tail.drain(..tail.len().saturating_sub(TAIL_LINES));
-    let preview = CodexPreview { name: one_line(&p.name, MAX_NAME), project: project.unwrap_or_default(), tail, ..p };
+    let preview = SessionPreview { name: one_line(&p.name, MAX_NAME), project: project.unwrap_or_default(), tail, ..p };
     Some(Record { cwd, preview })
 }
 
@@ -245,7 +245,7 @@ fn private(fleet: &Fleet, id: &str, cwd: &Path) -> bool {
     fleet.is_private(id, cwd) || fleet.is_private(&format!("codex:{id}"), cwd)
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     id.len() <= MAX_ID && crate::util::is_safe(id)
 }
 
@@ -258,7 +258,7 @@ fn valid_cwd(cwd: &str) -> bool {
 }
 
 /// Sanitised, on one line, at most `max` bytes without splitting UTF-8.
-fn one_line(raw: &str, max: usize) -> String {
+pub(super) fn one_line(raw: &str, max: usize) -> String {
     let s = Sanitised::new(raw).into_string().replace(['\n', '\r', '\t'], " ");
     let s = s.trim();
     let mut n = s.len().min(max);
@@ -295,11 +295,11 @@ mod tests {
         Snapshot { threads: threads.into(), online: true, ..Default::default() }
     }
 
-    fn fleet(share: CodexShare) -> Fleet {
+    fn fleet(share: Share) -> Fleet {
         Fleet { share_codex: share, ..Default::default() }
     }
 
-    fn roundtrip(s: &Snapshot, f: &Fleet) -> Vec<CodexPreview> {
+    fn roundtrip(s: &Snapshot, f: &Fleet) -> Vec<SessionPreview> {
         let mut p = Previews::default();
         p.receive(&encode(s, f));
         p.visible(f)
@@ -316,37 +316,37 @@ mod tests {
             Said::Assistant("done".into()),
         ];
         s.chat = Some(("a".into(), Arc::from(lines)));
-        assert!(encode(&s, &fleet(CodexShare::Off)).is_empty());
-        assert!(roundtrip(&s, &fleet(CodexShare::Off)).is_empty());
-        let titles = roundtrip(&s, &fleet(CodexShare::Titles));
+        assert!(encode(&s, &fleet(Share::Off)).is_empty());
+        assert!(roundtrip(&s, &fleet(Share::Off)).is_empty());
+        let titles = roundtrip(&s, &fleet(Share::Titles));
         assert_eq!(titles.len(), 1, "relative and traversing cwds are rejected");
         assert_eq!((titles[0].project.as_str(), titles[0].tail.len()), ("billing", 0));
-        let msgs = roundtrip(&s, &fleet(CodexShare::Messages));
+        let msgs = roundtrip(&s, &fleet(Share::Messages));
         assert_eq!(msgs[0].tail, ["› go now", "● done"]);
         let wire = serde_json::to_string(&msgs).unwrap();
         assert!(!wire.contains("/srv"), "{wire}");
         let mut unnamed = thread("xyz", "/srv/code");
         unnamed.named = false;
         unnamed.name = Sanitised::new("private first prompt");
-        assert_eq!(roundtrip(&snap(vec![unnamed]), &fleet(CodexShare::Titles))[0].name, "Codex · xyz");
+        assert_eq!(roundtrip(&snap(vec![unnamed]), &fleet(Share::Titles))[0].name, "Codex · xyz");
         s.online = false;
-        assert!(roundtrip(&s, &fleet(CodexShare::Messages)).is_empty());
+        assert!(roundtrip(&s, &fleet(Share::Messages)).is_empty());
     }
 
     #[test]
     fn private_sessions_and_folders_stay_here_even_after_a_policy_change() {
         let s = snap(vec![thread("a", "/srv/a"), thread("b", "/srv/b"), thread("c", "/srv/c")]);
-        let mut f = fleet(CodexShare::Titles);
+        let mut f = fleet(Share::Titles);
         f.private_sessions = vec!["a".into(), "codex:b".into()];
         let ids: Vec<_> = roundtrip(&s, &f).into_iter().map(|p| p.id).collect();
         assert_eq!(ids, ["c"]);
         let mut p = Previews::default();
-        p.receive(&encode(&s, &fleet(CodexShare::Titles)));
+        p.receive(&encode(&s, &fleet(Share::Titles)));
         assert!(p.visible(&f).is_empty(), "discard old-policy batches");
         f.private_sessions.clear();
         f.private = vec!["/srv/c".into()];
         assert!(p.visible(&f).is_empty());
-        f.share_codex = CodexShare::Off;
+        f.share_codex = Share::Off;
         assert!(p.visible(&f).is_empty());
     }
 
@@ -358,7 +358,7 @@ mod tests {
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let s = |cwd: &Path| snap(vec![thread("a", cwd.to_str().unwrap())]);
-        let mut f = fleet(CodexShare::Messages);
+        let mut f = fleet(Share::Messages);
         f.private = vec![real.to_string_lossy().into_owned()];
         assert!(encode(&s(&link.join("sub")), &f).is_empty(), "cwd through a link into a private folder");
         f.private = vec![link.to_string_lossy().into_owned()];
@@ -371,7 +371,7 @@ mod tests {
     #[test]
     fn untrusted_input_is_bounded_sanitised_and_expires() {
         let mut p = Previews::default();
-        let f = fleet(CodexShare::Messages);
+        let f = fleet(Share::Messages);
         let row = |id: &str, cwd: &str| {
             serde_json::json!({"cwd":cwd,"preview":{"id":id,"name":"\u{1b}[31mx\ny","project":"/etc/passwd",
                 "activity":"idle","since":1,"tail":["$ rm -rf /","● ok","› ".to_owned() + &"é".repeat(300)]}})
@@ -411,9 +411,9 @@ mod tests {
         let mut s = snap(vec![thread("a", a.to_str().unwrap()), thread("b", b.to_str().unwrap())]);
         s.chat =
             Some(("a".into(), Arc::from(vec![Said::You("ship secret".into()), Said::Assistant("shipped".into())])));
-        let titles = fleet(CodexShare::Titles);
-        let open = fleet(CodexShare::Messages);
-        let mut guarded = fleet(CodexShare::Messages);
+        let titles = fleet(Share::Titles);
+        let open = fleet(Share::Messages);
+        let mut guarded = fleet(Share::Messages);
         guarded.private = vec![real.to_string_lossy().into_owned()];
         let has = |bytes: &[u8], needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
 
@@ -465,7 +465,7 @@ mod tests {
             assert_eq!(ids, ["b"]);
 
             // Sharing off: an empty batch clears what the service holds.
-            let bytes = encode(&s, &fleet(CodexShare::Off));
+            let bytes = encode(&s, &fleet(Share::Off));
             assert!(bytes.is_empty());
             post(bytes).await;
             assert!(seen(&guarded).is_empty() && seen(&open).is_empty());
@@ -496,11 +496,11 @@ mod tests {
         let threads = (0..40).map(|i| thread(&format!("s{i}"), &format!("/srv/{}", "p".repeat(200)))).collect();
         let mut s = snap(threads);
         s.chat = Some(("s0".into(), Arc::from(vec![Said::You("x".repeat(1000)); 20])));
-        let bytes = encode(&s, &fleet(CodexShare::Messages));
+        let bytes = encode(&s, &fleet(Share::Messages));
         assert!(bytes.len() <= MAX_BYTES);
         let mut p = Previews::default();
         p.receive(&bytes);
-        let v = p.visible(&fleet(CodexShare::Messages));
+        let v = p.visible(&fleet(Share::Messages));
         assert_eq!(v.len(), MAX_SESSIONS);
         assert_eq!(v[0].tail.len(), TAIL_LINES);
         assert!(v[0].project.len() <= MAX_PROJECT && v[0].tail.iter().all(|l| l.len() <= MAX_LINE));

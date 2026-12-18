@@ -98,6 +98,8 @@ struct Ui {
     dialog: Option<Dialog>,
     settings_cursor: usize,
     settings_col: u8,
+    sharing_edit: Option<(crate::sync::fleet::ShareAgent, crate::sync::fleet::Share)>,
+    sharing_pending: Option<(String, Instant)>,
     /// The folder under the cursor on the Sync page.
     sync_cursor: usize,
     /// Lines the panel is scrolled up, and the session it is for.
@@ -445,7 +447,7 @@ impl App {
         }
         if let Some(h) = &self.sync {
             self.agent = h.snapshot();
-            if self.agent.sharing_codex
+            if self.agent.share_codex != crate::sync::fleet::Share::Off
                 && self.discovery.is_alive()
                 && self.config.codex.socket.is_none()
                 && self.config.codex.enabled
@@ -453,9 +455,9 @@ impl App {
                 h.observe_codex(&self.observed, self.open_codex_here().map(|k| k.id.as_str()));
             }
         }
+        self.follow_sharing();
         self.follow_connect();
         self.follow_start();
-        self.follow_transcript();
         let now = Instant::now();
         if self.ui.toast.as_ref().is_some_and(|(_, until)| now >= *until) {
             self.ui.toast = None;
@@ -464,6 +466,7 @@ impl App {
             self.ui.tmux_mouse_until = None;
         }
         self.rebuild();
+        self.follow_transcript();
     }
 
     /// New messages below the open panel's reading place, or the tmux
@@ -666,6 +669,30 @@ impl App {
                 self.ui.sending = None;
             }
         }
+        // A downgrade keeps the same session identity, but must not keep
+        // controls or cached full text from the earlier sharing level.
+        if self.cur_row().is_some_and(|r| {
+            !r.preview
+                && !r.is_local()
+                && r.key.origin == Origin::Claude
+                && rows.iter().any(|next| next.key == r.key && next.preview)
+        }) {
+            self.ui.scroll_for = None;
+            self.layout = None;
+            self.ui.screen = None;
+            self.ui.selection = None;
+            if self.ui.compose.take().is_some() {
+                self.say("Now read-only. Prompt closed without sending.");
+            }
+            if matches!(self.ui.dialog, Some(Dialog::Notify { .. } | Dialog::Handoff { .. })) {
+                self.ui.dialog = None;
+            }
+        }
+        if let Some(Confirm::Stop { key, .. }) = &self.ui.confirm {
+            if !rows.iter().any(|r| &r.key == key && !r.preview) {
+                self.ui.confirm = None;
+            }
+        }
         self.rows = rows;
         if let Some((key, at)) = self.ui.landing.take() {
             if let Some(r) = self.rows.iter().find(|r| {
@@ -744,6 +771,7 @@ impl App {
         self.ui.filter = None;
         self.ui.compose = None;
         self.drop_codex();
+        self.ui.sharing_edit = None;
         self.ui.page = Page::Sessions;
         self.ui.dialog = None;
         self.ui.confirm = None;
@@ -887,6 +915,7 @@ impl App {
             KeyCode::Tab | KeyCode::BackTab => {
                 let i = Page::ALL.iter().position(|p| *p == self.ui.page).unwrap_or(0);
                 let n = Page::ALL.len();
+                self.ui.sharing_edit = None;
                 self.ui.page = Page::ALL[if code == KeyCode::Tab { (i + 1) % n } else { (i + n - 1) % n }];
                 return;
             }
@@ -909,14 +938,10 @@ impl App {
 
     fn current_transcript(&self) -> Option<&[Said]> {
         let r = self.cur_row()?;
-        if matches!(r.status, Status::Starting | Status::NotStarted) {
+        if r.preview || matches!(r.status, Status::Starting | Status::NotStarted) {
             return Some(&r.tail);
         }
         if r.key.origin == Origin::Codex {
-            // A peer's preview is all of its conversation there is here.
-            if !r.is_local() {
-                return Some(&r.tail);
-            }
             let chat = self.observed.transcript(&r.key.id);
             return if self.observed.online { chat } else { Some(chat.unwrap_or_default()) };
         }
@@ -1316,7 +1341,7 @@ mod app_tests {
 
     #[test]
     fn a_peers_codex_preview_never_reads_or_waits_on_a_thread_here() {
-        use crate::sync::protocol::{CodexPreview, DeviceState};
+        use crate::sync::protocol::{DeviceState, SessionPreview};
         let mut app =
             App::for_test(Bridge::NoOp, vec![snap("shared", SessionKind::Terminal, SessionState::Processing)]);
         let thread = codex::Thread {
@@ -1337,7 +1362,7 @@ mod app_tests {
         let state = DeviceState {
             generated_at: now,
             codex_version: 1,
-            codex: vec![CodexPreview {
+            codex: vec![SessionPreview {
                 id: "shared".into(),
                 name: "Remote".into(),
                 project: "api".into(),
@@ -1367,6 +1392,56 @@ mod app_tests {
         app.agent.peers[0].state.as_mut().unwrap().codex[0].tail.clear();
         app.rebuild();
         assert_eq!(app.current_transcript(), Some(&[][..]), "titles only: an empty preview, not a wait");
+    }
+
+    #[test]
+    fn downgrading_a_remote_claude_session_revokes_open_controls_and_history() {
+        use crate::sync::protocol::{DeviceState, RemoteSession, SessionPreview, CLAUDE_VERSION};
+        let mut app = App::for_test(Bridge::NoOp, vec![]);
+        let now = crate::util::now_secs();
+        let key = RowKey { origin: Origin::Claude, device: Some("studio".into()), id: "s1".into() };
+        let state = DeviceState {
+            generated_at: now,
+            claude_version: CLAUDE_VERSION,
+            sessions: vec![RemoteSession {
+                id: key.id.clone(),
+                injectable: true,
+                tail: vec!["› earlier full transcript".into()],
+                name: "Work".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        app.agent.peers = vec![crate::sync::agent::PeerView {
+            name: "studio".into(),
+            state: Some(state),
+            state_generated_at: Some(now),
+            last_heard: Some(now),
+        }];
+        app.rebuild();
+        app.select_row(key.clone());
+        app.ui.open = true;
+        app.ui.compose = Some(crate::tui::editor::Editor::with_text("not sent", 100));
+        app.ui.confirm = Some(Confirm::Stop { key: key.clone(), label: "Work".into() });
+        assert!(!app.current_transcript().unwrap().is_empty());
+        let state = app.agent.peers[0].state.as_mut().unwrap();
+        state.sessions.clear();
+        state.claude.push(SessionPreview {
+            id: key.id,
+            name: "Work".into(),
+            project: "api".into(),
+            activity: codex::Activity::Idle,
+            since: now,
+            tail: vec![],
+        });
+        app.rebuild();
+        assert!(app.ui.compose.is_none() && app.ui.confirm.is_none());
+        assert_eq!(app.current_transcript(), Some(&[][..]));
+        for k in ['i', 'x', 't', 'n', 'e'] {
+            press(&mut app, KeyCode::Char(k));
+        }
+        assert!(app.ui.compose.is_none() && app.ui.confirm.is_none() && app.ui.dialog.is_none());
+        assert!(!app.ui.expanded);
     }
 
     // Killing the desktop app's embedded claude from outside leaves the

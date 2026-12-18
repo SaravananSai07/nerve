@@ -25,6 +25,14 @@ impl Origin {
             Self::Request => "Device",
         }
     }
+
+    /// The app a person continues a session in.
+    pub(crate) fn app(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            _ => self.label(),
+        }
+    }
 }
 
 /// A row's identity: origin, device (None for this one) and native id. The
@@ -260,6 +268,8 @@ pub(crate) struct Row {
     pub(crate) can_send: bool,
     /// A peer's recent transcript; local transcripts come from discovery.
     pub(crate) tail: Vec<Said>,
+    /// A peer's read-only preview (Claude or Codex): no path, asks or controls.
+    pub(crate) preview: bool,
 }
 
 impl Row {
@@ -313,25 +323,28 @@ pub(crate) fn local_row(s: &Session, facts: &dyn LocalFacts) -> Row {
         why,
         ask,
         tail: Vec::new(),
+        preview: false,
     }
 }
 
-/// A Codex thread's status, here or as a peer previews it, and why it waits.
-fn codex_status(activity: crate::detect::codex::Activity, online: bool) -> (Status, Option<&'static str>) {
+/// A Codex thread's status, here or as a peer previews it (Codex or
+/// Claude, by `origin`), and why it waits.
+fn activity_status(activity: crate::detect::codex::Activity, online: bool, origin: Origin) -> (Status, Option<String>) {
     use crate::detect::codex::Activity;
+    let app = origin.app();
     match activity {
         _ if !online => (Status::Offline, None),
         Activity::Working => (Status::Working, None),
-        Activity::Question => (Status::Asking, Some("Waiting for input in Codex.")),
-        Activity::Permission => (Status::Permission, Some("Waiting for permission in Codex.")),
+        Activity::Question => (Status::Asking, Some(format!("Waiting for input in {app}."))),
+        Activity::Permission => (Status::Permission, Some(format!("Waiting for permission in {app}."))),
         Activity::Failed => (Status::Failed, None),
-        Activity::Interrupted => (Status::Idle, Some("Interrupted")),
+        Activity::Interrupted => (Status::Idle, Some("Interrupted".into())),
         Activity::Idle => (Status::Idle, None),
     }
 }
 
 pub(crate) fn codex_row(t: &crate::detect::codex::Thread, online: bool, now: u64) -> Row {
-    let (status, why) = codex_status(t.activity, online);
+    let (status, why) = activity_status(t.activity, online, Origin::Codex);
     Row {
         key: RowKey { origin: Origin::Codex, device: None, id: t.id.to_string() },
         title: t.name.to_string(),
@@ -342,13 +355,14 @@ pub(crate) fn codex_row(t: &crate::detect::codex::Thread, online: bool, now: u64
         cost: 0.0,
         status,
         since: now.saturating_sub(t.since),
-        why: why.map(String::from),
+        why,
         ask: None,
         private: false,
         notify: false,
         synced: false,
         can_send: false,
         tail: Vec::new(),
+        preview: false,
     }
 }
 
@@ -414,39 +428,47 @@ pub(crate) fn remote_rows(device: &str, age: u64, state: &crate::sync::protocol:
                 can_send: s.injectable && !offline,
                 synced: state.folders.iter().any(|f| std::path::Path::new(&s.cwd).starts_with(&f.path)),
                 tail: conversation_of_lines(&s.tail),
+                preview: false,
             }
         })
         .collect();
+    // A stale preview would show old messages as if current.
     if offline {
         return rows;
     }
     let mut seen = std::collections::HashSet::new();
-    rows.extend(
-        state
-            .codex_previews()
-            .iter()
-            .map(|c| codex_preview_row(device, age, offline, state.generated_at, c))
-            .filter(|r| seen.insert(r.key.id.clone())),
-    );
+    let previews: Vec<Row> = state
+        .claude_previews()
+        .iter()
+        .map(|p| (Origin::Claude, p))
+        .chain(state.codex_previews().iter().map(|p| (Origin::Codex, p)))
+        .map(|(origin, p)| preview_row(origin, device, age, state.generated_at, p))
+        .filter(|r| seen.insert((r.key.origin, r.key.id.clone())))
+        .collect();
+    // A peer that sends a session both ways shows only the read-only one.
+    if !seen.is_empty() {
+        rows.retain(|r| !seen.contains(&(r.key.origin, clean(&r.key.id))));
+    }
+    rows.extend(previews);
     rows
 }
 
-/// A Codex thread a peer chose to share: read-only, with no path, no
-/// controls and a tail of what was typed and answered only. Its own
-/// identity (origin and device), so it never stands for a thread here or
-/// a Claude session there with the same id.
-fn codex_preview_row(
+/// A Claude session or Codex thread a peer chose to share: read-only,
+/// with no path, no controls and a tail of what was typed and answered
+/// only. Its own identity (origin and device), so it never stands for a
+/// session here or one of the other agent there with the same id.
+fn preview_row(
+    origin: Origin,
     device: &str,
     age: u64,
-    offline: bool,
     generated_at: u64,
-    c: &crate::sync::protocol::CodexPreview,
+    c: &crate::sync::protocol::SessionPreview,
 ) -> Row {
-    let (status, why) = codex_status(c.activity, !offline);
+    let (status, why) = activity_status(c.activity, true, origin);
     let mut tail = conversation_of_lines(&c.tail);
     tail.retain(|s| matches!(s, Said::You(_) | Said::Assistant(_)));
     Row {
-        key: RowKey { origin: Origin::Codex, device: Some(device.to_string()), id: clean(&c.id) },
+        key: RowKey { origin, device: Some(device.to_string()), id: clean(&c.id) },
         title: clean(&c.name),
         project: clean(&c.project),
         path: String::new(),
@@ -456,13 +478,14 @@ fn codex_preview_row(
         status,
         // Both times are by the peer's clock.
         since: generated_at.saturating_sub(c.since).saturating_add(age),
-        why: why.map(String::from),
+        why,
         ask: None,
         private: false,
         notify: false,
         synced: false,
         can_send: false,
         tail,
+        preview: true,
     }
 }
 
@@ -495,6 +518,7 @@ pub(crate) fn start_row(
         synced: false,
         can_send: false,
         tail: vec![Said::You(prompt.trim().to_string())],
+        preview: false,
     }
 }
 
@@ -534,6 +558,7 @@ pub(crate) fn approval_row(
         synced: false,
         can_send: false,
         tail: Vec::new(),
+        preview: false,
     }
 }
 
@@ -588,8 +613,7 @@ pub(crate) fn arrange(rows: &[Row], grouping: Grouping, filter: Option<Origin>, 
         .map(|group| {
             let title = match section(&group[0]) {
                 Section::Priority(b) => b.title().into(),
-                Section::Agent(Origin::Claude) => "Claude Code".into(),
-                Section::Agent(a) => a.label().into(),
+                Section::Agent(a) => a.app().into(),
                 Section::Project(name, device, path) => {
                     let mut label = name.to_owned();
                     if let Some(dev) = device {
@@ -689,6 +713,7 @@ fn row_for_test(id: &str, device: Option<&str>, status: Status, since: u64) -> R
         can_send: true,
         synced: false,
         tail: Vec::new(),
+        preview: false,
     }
 }
 
@@ -827,8 +852,8 @@ mod tests {
     #[test]
     fn a_peers_codex_preview_is_its_own_read_only_row() {
         use crate::detect::codex::Activity;
-        use crate::sync::protocol::{CodexPreview, DeviceState, RemoteSession};
-        let preview = |id: &str, activity| CodexPreview {
+        use crate::sync::protocol::{DeviceState, RemoteSession, SessionPreview};
+        let preview = |id: &str, activity| SessionPreview {
             id: id.into(),
             name: "Build\u{1b}[2J".into(),
             project: "api\u{7}".into(),
@@ -856,10 +881,22 @@ mod tests {
         assert_eq!(codex.key, RowKey { origin: Origin::Codex, device: Some("studio".into()), id: "s1".into() });
         assert_eq!((codex.title.as_str(), codex.project.as_str(), codex.path.as_str()), ("Build", "api", ""));
         assert_eq!((codex.status, codex.since), (Status::Permission, 65));
+        assert!(codex.preview && !claude.preview);
         assert!(codex.ask.is_none() && !codex.can_send && !codex.notify && !codex.synced);
         assert_eq!(codex.tail, [Said::You("go".into()), Said::Assistant("done".into())], "no tools or failures");
         let stale = remote_rows("studio", OFFLINE_AFTER_SECS, &state);
         assert_eq!(stale.len(), 1, "an offline device must not display old Codex messages");
+
+        state.claude_version = 1;
+        state.claude = vec![preview("s1", Activity::Question), preview("s1", Activity::Idle)];
+        let rows = remote_rows("studio", 5, &state);
+        let keys: Vec<_> = rows.iter().map(|r| (r.key.origin, r.preview)).collect();
+        assert_eq!(keys, [(Origin::Claude, true), (Origin::Codex, true)], "the read-only Claude row wins, once");
+        let claude = &rows[0];
+        assert_eq!((claude.title.as_str(), claude.path.as_str(), claude.status), ("Build", "", Status::Asking));
+        assert_eq!(claude.why.as_deref(), Some("Waiting for input in Claude Code."));
+        assert!(claude.ask.is_none() && !claude.can_send && claude.tail.len() == 2);
+        assert!(remote_rows("studio", OFFLINE_AFTER_SECS, &state).iter().all(|r| !r.preview));
     }
 
     #[test]

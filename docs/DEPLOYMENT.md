@@ -125,15 +125,42 @@ close and reopen the panel to retry. The one-shot `--list` and `--dump`
 commands allow five seconds for the server; a large or slow server can
 therefore show more sessions in the TUI than in a one-shot snapshot.
 
-### Sharing Codex previews
+### Sharing from this device
 
-Local discovery requires no setup. Sharing is separate and **off by default**.
-After pairing, set a top-level key in the source device's `sync/fleet.toml`
-(before any `[table]`), not in `config.toml`:
+Update both devices, including any background sync service, before using these
+controls. **Old publishers do not understand `share_claude` and can still
+share Claude sessions in full.** Do not downgrade the source or run an older
+service alongside the new TUI if relying on restricted sharing.
+
+On the source device, open **Settings → Sharing from this device**. After
+setting up sync, select **Claude Code** or **Codex** with `↑`/`↓`. Use
+`←`/`→` to choose a level. The dot marks the saved level. `Enter` or `Space`
+applies the proposed level; `Esc` or moving away cancels. Wait for the save
+confirmation. Changes apply to all linked peers, not to local monitoring,
+file sync or other device features.
+
+- **Off** sends no sessions for this agent. Codex starts here.
+- **Titles** shares the name, project basename, identity and activity.
+- **Messages** adds up to eight recent user and assistant snippets per
+  preview (240 bytes each). Claude uses the available transcript tail.
+- **Full** (Claude Code only) keeps existing sync, transcript access and
+  remote controls, subject to the other permission and privacy settings.
+  This is the default, including for existing installations.
+
+Titles and Messages are read-only. Each agent sends at most 24 previews to
+peers advertising support for that agent. Private projects and sessions are
+excluded. Titles and text can contain sensitive information; changing the
+setting cannot recall information already delivered.
+
+Settings saves these top-level fields in `sync/fleet.toml`. For manual
+configuration put them before any `[table]`, for example:
 
 ```toml
-share_codex = "titles"  # "off" (default), "titles" or "messages"
+share_claude = "messages"
+share_codex = "titles"
 ```
+
+### Sharing Codex previews
 
 Keep the source TUI running with automatic Codex discovery. Use compatible
 builds on both devices (0.10.0 or later), including any `nerve sync agent`

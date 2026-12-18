@@ -241,6 +241,34 @@ fn resolved_in_transcript(transcript: &Path, tool: &str, tool_input: &Value) -> 
     false
 }
 
+/// May this hook input wait for a peer's answer? Only when Claude is
+/// shared in full and the session is not private; questions also need
+/// `remote_questions` (checking `away` only then), permissions
+/// `remote_permissions`.
+fn goes_remote(fleet: &super::fleet::Fleet, input: &Value, away: impl FnOnce() -> bool) -> bool {
+    // Below full sharing peers see no Claude sessions, so none can answer.
+    if fleet.share_claude != super::fleet::Share::Full {
+        return false;
+    }
+    // A private session's prompts stay on this device.
+    let cwd = input.get("cwd").and_then(Value::as_str).unwrap_or("");
+    let sid = input.get("session_id").and_then(Value::as_str).unwrap_or("");
+    if fleet.is_private(sid, Path::new(cwd)) {
+        return false;
+    }
+    if input.get("hook_event_name").and_then(Value::as_str) == Some("PreToolUse") {
+        // The question dialog stays hidden while this hook runs, so only
+        // take it remote when nobody is at this keyboard.
+        match fleet.remote_questions.as_str() {
+            "always" => true,
+            "never" => false,
+            _ => away(),
+        }
+    } else {
+        fleet.remote_permissions
+    }
+}
+
 /// Claude hook entry point. Prints a decision when a peer answers; prints
 /// nothing (= Claude asks locally as usual) on timeout, when the user
 /// answers at the keyboard, or when no sync agent is running.
@@ -248,33 +276,13 @@ pub(crate) fn hook(dir: &std::path::Path) -> Result<String, String> {
     let mut raw = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw).map_err(|e| e.to_string())?;
     let input: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-    let fleet = super::fleet::Fleet::load(dir).unwrap_or_default();
-    if !super::agent::agent_alive(dir) {
+    let Some(fleet) = super::fleet::Fleet::load(dir) else {
         return Ok(String::new());
-    }
-    // A private session's prompts stay on this device.
-    let cwd = input.get("cwd").and_then(Value::as_str).unwrap_or("");
-    let sid = input.get("session_id").and_then(Value::as_str).unwrap_or("");
-    if fleet.is_private(sid, std::path::Path::new(cwd)) {
+    };
+    if !super::agent::agent_alive(dir) || !goes_remote(&fleet, &input, || super::agent::away_flag(dir).exists()) {
         return Ok(String::new());
     }
     let tool = input.get("tool_name").and_then(Value::as_str).unwrap_or("").to_string();
-    let is_question = input.get("hook_event_name").and_then(Value::as_str) == Some("PreToolUse");
-    if is_question {
-        // The question dialog stays hidden while this hook runs, so only
-        // take it remote when nobody is at this keyboard.
-        let away = super::agent::away_flag(dir).exists();
-        let allowed = match fleet.remote_questions.as_str() {
-            "always" => true,
-            "never" => false,
-            _ => away,
-        };
-        if !allowed {
-            return Ok(String::new());
-        }
-    } else if !fleet.remote_permissions {
-        return Ok(String::new());
-    }
     let transcript = input.get("transcript_path").and_then(Value::as_str).map(PathBuf::from);
     let tool_input = input.get("tool_input").cloned().unwrap_or(Value::Null);
     let answered_locally = || transcript.as_deref().is_some_and(|t| resolved_in_transcript(t, &tool, &tool_input));
@@ -351,6 +359,28 @@ mod tests {
         assert!(mb.pending().is_empty());
         assert!(!mb.answer("ffff", &Answer::Allow).unwrap(), "late answer reports gone");
         assert!(!mb.answer("../x", &Answer::Allow).unwrap(), "ids are validated");
+    }
+
+    #[test]
+    fn hooks_wait_remotely_only_when_claude_is_shared_in_full() {
+        use super::super::fleet::{Fleet, Share};
+        let perm = json!({"hook_event_name": "PermissionRequest", "tool_name": "Write", "session_id": "s1",
+                          "cwd": "/srv/p", "tool_input": {}});
+        let mut f = Fleet { remote_questions: "always".into(), ..Default::default() };
+        assert!(goes_remote(&f, &perm, || false) && goes_remote(&f, &ask_input(), || false));
+        for level in [Share::Off, Share::Titles, Share::Messages] {
+            f.share_claude = level;
+            assert!(!goes_remote(&f, &perm, || true), "{level:?}: no remote permissions");
+            assert!(!goes_remote(&f, &ask_input(), || true), "{level:?}: no remote questions");
+        }
+        f.share_claude = Share::Full;
+        f.private_sessions.push("s1".into());
+        assert!(!goes_remote(&f, &perm, || true), "private sessions stay local");
+        f.private_sessions.clear();
+        f.remote_questions = "away".into();
+        assert!(!goes_remote(&f, &ask_input(), || false) && goes_remote(&f, &ask_input(), || true));
+        f.remote_permissions = false;
+        assert!(!goes_remote(&f, &perm, || true));
     }
 
     #[test]

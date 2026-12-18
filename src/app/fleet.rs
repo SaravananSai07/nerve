@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use super::App;
 use crate::notify::{NotifyBook, NotifyPrefs};
 use crate::sync::agent::{AgentHandle, FleetReq, PeerView, Request, SyncView};
-use crate::sync::fleet::PrivateTarget;
+use crate::sync::fleet::{PrivateTarget, Share, ShareAgent};
 use crate::sync::folders::Others;
 use crate::sync::handoff::PROMPT_MAX;
 use crate::sync::protocol::{Answer, Approval, Asked, Body, Decision, StartSpec};
@@ -211,7 +211,7 @@ impl App {
     /// Hand `body` to the session's own device: this one's agent for a
     /// local session (private ones included), a peer's for the rest.
     fn send(&mut self, key: &RowKey, body: Body) -> bool {
-        if key.origin != crate::tui::model::Origin::Claude {
+        if key.origin != model::Origin::Claude || key.device.is_some() && self.row(key).is_none_or(|r| r.preview) {
             return false;
         }
         let Some(h) = &self.sync else {
@@ -585,12 +585,13 @@ impl App {
                 self.remote.asked = None;
             }
         }
-        self.remote.said.retain(|k, _| self.rows.iter().any(|r| r.key == *k));
+        self.remote.said.retain(|k, _| self.rows.iter().any(|r| !r.preview && r.key == *k));
         let open = self.ui.open && self.ui.page == crate::tui::Page::Sessions;
         // Only a Claude session has a transcript to fetch: a peer's Codex
         // preview is all it shares, and a fetch by its id could reach a
         // Claude session there with the same id.
-        let Some(row) = self.cur_row().filter(|r| open && !r.is_local() && r.key.origin == model::Origin::Claude)
+        let Some(row) =
+            self.cur_row().filter(|r| open && !r.preview && !r.is_local() && r.key.origin == model::Origin::Claude)
         else {
             return;
         };
@@ -622,6 +623,23 @@ impl App {
     /// The open session's transcript from its device, once it came.
     pub(super) fn remote_transcript(&self, key: &RowKey) -> Option<&[crate::tui::model::Said]> {
         self.remote.said.get(key).map(Vec::as_slice)
+    }
+
+    pub(super) fn set_sharing(&mut self, agent: ShareAgent, level: Share) {
+        let Some(h) = &self.sync else { return self.say(CONNECT_FIRST) };
+        let id = h.request(Request::SetSharing { agent, level, expires: now_secs() + 10 });
+        self.ui.sharing_pending = Some((id, std::time::Instant::now()));
+    }
+
+    pub(super) fn follow_sharing(&mut self) {
+        let Some((id, at)) = &self.ui.sharing_pending else { return };
+        let msg = match self.agent.log.iter().rev().find_map(|l| crate::sync::ipc::outcome_of(l, id)) {
+            Some((_, msg)) => clean(msg),
+            None if at.elapsed().as_secs() > 12 => "Save unconfirmed. Check Settings.".to_string(),
+            None => return,
+        };
+        self.ui.sharing_pending = None;
+        self.say(msg);
     }
 
     // ---- devices ----

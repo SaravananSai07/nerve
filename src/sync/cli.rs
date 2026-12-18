@@ -445,7 +445,8 @@ fn status(dir: &std::path::Path, json: bool) -> Result<String, String> {
                         if s.subagents > 0 { format!(" · {} subagents", s.subagents) } else { String::new() }
                     ));
                 }
-                out.push_str(&codex_previews(d));
+                out.push_str(&previews("claude", d.claude_previews()));
+                out.push_str(&previews("codex", d.codex_previews()));
                 for r in &d.requests {
                     out.push_str(&format!(
                         "  ? {} [{}] {}: {}{}\n",
@@ -475,16 +476,16 @@ fn status(dir: &std::path::Path, json: bool) -> Result<String, String> {
     Ok(out)
 }
 
-/// A peer's shared Codex threads: read only, so no id to act on, and each
-/// peer string flattened to one sanitised, bounded line.
-fn codex_previews(d: &DeviceState) -> String {
+/// A peer's shared `agent` (claude or codex) previews: read only, so no id
+/// to act on, and each peer string flattened to one sanitised, bounded line.
+fn previews(agent: &str, list: &[protocol::SessionPreview]) -> String {
     use crate::detect::codex::Activity;
     let line = |s: &str, max: usize| {
         let flat = Sanitised::new(s).as_str().split_whitespace().collect::<Vec<_>>().join(" ");
         crate::util::text::truncate_graphemes(&flat, max)
     };
     let mut out = String::new();
-    for c in d.codex_previews() {
+    for c in list {
         let activity = match c.activity {
             Activity::Working => "working",
             Activity::Permission => "needs permission",
@@ -494,7 +495,7 @@ fn codex_previews(d: &DeviceState) -> String {
             Activity::Interrupted => "interrupted",
         };
         out.push_str(&format!(
-            "  codex (read-only) {} — {activity} since {} · {}\n",
+            "  {agent} (read-only) {} — {activity} since {} · {}\n",
             line(&c.name, 80),
             ipc::clock(c.since),
             line(&c.project, 60)
@@ -1199,7 +1200,7 @@ mod tests {
 
     #[test]
     fn codex_previews_are_read_only_and_sanitised() {
-        let p = protocol::CodexPreview {
+        let p = protocol::SessionPreview {
             id: "019secret-thread-id".into(),
             name: "\u{1b}[31mBilling\nfix".into(),
             project: "app".into(),
@@ -1208,11 +1209,33 @@ mod tests {
             tail: vec!["› one".into(), "Run rm -rf".into(), "› two".into(), "● done\u{7}".into()],
         };
         let mut d = DeviceState { codex: vec![p], ..Default::default() };
-        assert!(codex_previews(&d).is_empty(), "no version, nothing read");
+        assert!(previews("codex", d.codex_previews()).is_empty(), "no version, nothing read");
         d.codex_version = protocol::CODEX_VERSION;
-        let out = codex_previews(&d);
+        let out = previews("codex", d.codex_previews());
         assert!(out.contains("codex (read-only) Billing fix — has a question"), "{out}");
         assert!(out.contains("› two") && out.contains("● done") && !out.contains("› one"), "{out}");
         assert!(!out.contains("019secret") && !out.contains("rm -rf") && !out.contains('\u{1b}'), "{out}");
+    }
+
+    #[test]
+    fn claude_previews_are_labelled_read_only_and_versioned() {
+        let p = protocol::SessionPreview {
+            id: "secret-session-id".into(),
+            name: "Refactor".into(),
+            project: "app".into(),
+            activity: crate::detect::codex::Activity::Working,
+            since: 0,
+            tail: Vec::new(),
+        };
+        let mut d = DeviceState { claude: vec![p], ..Default::default() };
+        assert!(previews("claude", d.claude_previews()).is_empty(), "no version, nothing read");
+        d.claude_version = protocol::CLAUDE_VERSION;
+        let out = previews("claude", d.claude_previews());
+        assert_eq!(out.lines().count(), 1, "titles only: {out}");
+        assert!(out.contains("claude (read-only) Refactor — working") && !out.contains("secret"), "{out}");
+        d.claude[0].tail = vec!["› ask".into(), "● reply".into()];
+        let out = previews("claude", d.claude_previews());
+        assert!(out.contains("› ask") && out.contains("● reply"), "{out}");
+        assert!(previews("codex", d.codex_previews()).is_empty(), "kept apart from codex");
     }
 }

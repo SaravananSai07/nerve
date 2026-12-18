@@ -390,19 +390,37 @@ pub(crate) struct DeviceState {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) codex_version: u8,
     /// Read-only Codex threads, sent only when its owner opted in.
-    #[serde(default, deserialize_with = "lenient_codex", skip_serializing_if = "Vec::is_empty")]
-    pub(crate) codex: Vec<CodexPreview>,
+    #[serde(default, deserialize_with = "lenient_previews", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) codex: Vec<SessionPreview>,
+    /// The Claude preview version we can read; absent on older devices.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) claude_version: u8,
+    /// Read-only Claude sessions, sent instead of `sessions` when its
+    /// owner shares only titles or messages.
+    #[serde(default, deserialize_with = "lenient_previews", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) claude: Vec<SessionPreview>,
 }
 
 /// The Codex preview shape this build reads.
 pub(crate) const CODEX_VERSION: u8 = 1;
+/// The Claude preview shape this build reads.
+pub(crate) const CLAUDE_VERSION: u8 = 1;
 pub(crate) const MAX_PREVIEWS: usize = 24;
 
 impl DeviceState {
     /// Codex previews in a shape this build knows; none otherwise.
-    pub(crate) fn codex_previews(&self) -> &[CodexPreview] {
+    pub(crate) fn codex_previews(&self) -> &[SessionPreview] {
         if self.codex_version == CODEX_VERSION {
             &self.codex
+        } else {
+            &[]
+        }
+    }
+
+    /// Claude previews in a shape this build knows; none otherwise.
+    pub(crate) fn claude_previews(&self) -> &[SessionPreview] {
+        if self.claude_version == CLAUDE_VERSION {
+            &self.claude
         } else {
             &[]
         }
@@ -415,12 +433,12 @@ fn is_zero(n: &u8) -> bool {
 
 /// A preview this build can't read (another version, a new activity) is
 /// dropped alone, never failing the whole state.
-fn lenient_codex<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<CodexPreview>, D::Error> {
+fn lenient_previews<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SessionPreview>, D::Error> {
     Ok(match serde_json::Value::deserialize(d)? {
         serde_json::Value::Array(items) => items
             .into_iter()
             .filter_map(|v| {
-                let mut p: CodexPreview = serde_json::from_value(v).ok()?;
+                let mut p: SessionPreview = serde_json::from_value(v).ok()?;
                 p.tail.truncate(TAIL_LINES);
                 Some(p)
             })
@@ -430,10 +448,11 @@ fn lenient_codex<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<CodexPrev
     })
 }
 
-/// One Codex thread as peers see it: no cwd and nothing to act on.
-/// `tail` holds only "› text" (the user) and "● text" (final answers).
+/// One Codex thread or Claude session as peers see it: no cwd and
+/// nothing to act on. `tail` holds only "› text" (the user) and
+/// "● text" (replies); empty when only titles are shared.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub(crate) struct CodexPreview {
+pub(crate) struct SessionPreview {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) project: String,
@@ -912,7 +931,7 @@ mod tests {
         let old: DeviceState = serde_json::from_value(legacy).unwrap();
         assert!(old.codex_previews().is_empty());
 
-        let p = CodexPreview {
+        let p = SessionPreview {
             id: "t1".into(),
             name: "Billing".into(),
             project: "app".into(),
@@ -937,6 +956,41 @@ mod tests {
         assert_eq!(mixed.codex_previews(), [p], "an unreadable preview is dropped alone");
         v["codex"] = "garbage".into();
         assert!(serde_json::from_value::<DeviceState>(v).unwrap().codex.is_empty());
+    }
+
+    #[test]
+    fn claude_previews_are_additive_versioned_and_apart_from_codex() {
+        let legacy = serde_json::to_value(DeviceState::default()).unwrap();
+        assert!(legacy.get("claude").is_none() && legacy.get("claude_version").is_none(), "{legacy}");
+        assert!(serde_json::from_value::<DeviceState>(legacy).unwrap().claude_previews().is_empty());
+
+        let p = SessionPreview {
+            id: "s1".into(),
+            name: "Refactor".into(),
+            project: "app".into(),
+            activity: crate::detect::codex::Activity::Idle,
+            since: 7,
+            tail: (0..12).map(|i| format!("› {i}")).collect(),
+        };
+        let st = DeviceState { claude_version: CLAUDE_VERSION, claude: vec![p], ..Default::default() };
+        let e = Envelope::new("mini", Body::State(Box::new(st)));
+        let Body::State(back) = Envelope::decode(&e.encode()).unwrap().body else { panic!() };
+        assert_eq!(back.claude_previews().len(), 1);
+        assert_eq!(back.claude_previews()[0].tail.len(), TAIL_LINES, "tails are capped on read");
+        assert!(back.codex_previews().is_empty() && back.sessions.is_empty());
+
+        let mut v = serde_json::to_value(&*back).unwrap();
+        assert!(v.get("codex").is_none() && v.get("codex_version").is_none(), "{v}");
+        v["claude_version"] = 2.into();
+        assert!(serde_json::from_value::<DeviceState>(v.clone()).unwrap().claude_previews().is_empty());
+        v["claude_version"] = 1.into();
+        v["claude"] =
+            serde_json::json!([{"id":"x"}, {"id":"t","name":"T","project":"p","activity":"working","since":1}]);
+        let mixed: DeviceState = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(mixed.claude_previews().len(), 1, "an unreadable preview is dropped alone");
+        assert!(mixed.claude_previews()[0].tail.is_empty(), "titles only");
+        v["claude"] = 5.into();
+        assert!(serde_json::from_value::<DeviceState>(v).unwrap().claude.is_empty());
     }
 
     #[test]

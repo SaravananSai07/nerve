@@ -121,7 +121,10 @@ impl App {
                 }
             }
         }
-        if self.cur_row().is_some_and(|r| r.key.origin != Origin::Claude)
+        if matches!(code, KeyCode::Char('t' | 'e')) && self.cur_row().is_some_and(|r| r.preview) {
+            return self.say("Read-only preview. Continue on its device.");
+        }
+        if self.cur_row().is_some_and(|r| r.preview || r.key.origin != Origin::Claude)
             && matches!(code, KeyCode::Char('1'..='9' | 'i' | 'n' | 'p' | 'x' | 'r' | 'R' | 'P' | 'H'))
         {
             return self.say("Read-only here. Continue in the original session.");
@@ -641,7 +644,7 @@ impl App {
         if key.origin != Origin::Claude {
             return;
         }
-        let Some(name) = self.row(key).map(|r| label(&r.project, key)) else { return };
+        let Some(name) = self.row(key).filter(|r| !r.preview).map(|r| label(&r.project, key)) else { return };
         if key.device.is_some() {
             self.stop_remote(key);
             return self.say(format!("Asked {name} to stop."));
@@ -765,7 +768,7 @@ impl App {
         if row.status == Status::Request {
             return vec![h("y", "Allow"), h("↵", "Review"), h("n", "Refuse"), h("/", "Find"), h("?", "Keys")];
         }
-        if row.key.origin == Origin::Codex {
+        if row.preview || row.key.origin == Origin::Codex {
             let panel = if self.ui.open { h("Esc", "Back") } else { h("↵", "Open") };
             let mut v = vec![panel];
             if row.key.device.is_none()
@@ -784,7 +787,7 @@ impl App {
                 v.push(h("R", "Rename"));
             }
             v.extend([h("f", "Agent"), h("/", "Find")]);
-            if self.ui.open {
+            if self.ui.open && !row.preview {
                 v.push(h("e", "Tools"));
             }
             v.extend([h("c", "Copy title"), h("?", "Keys")]);

@@ -75,27 +75,52 @@ pub(crate) struct Fleet {
     pub(crate) folders: Vec<FolderCfg>,
     /// Hours a file a sync replaced or deleted is kept, to undo it.
     pub(crate) keep_versions_hours: u64,
+    /// What peers see of this device's Claude sessions. `full` (the
+    /// default) shares them as before: watch, type, answer prompts.
+    /// Below that peers get a read-only preview list at most.
+    pub(crate) share_claude: Share,
     /// What peers see of this device's Codex threads, read-only. Only
     /// this device's opt-in sends anything; receivers need none.
-    #[serde(skip_serializing_if = "CodexShare::is_off")]
-    pub(crate) share_codex: CodexShare,
+    #[serde(skip_serializing_if = "Share::is_off", deserialize_with = "codex_share")]
+    pub(crate) share_codex: Share,
 }
 
+/// How much of one agent's sessions this device sends to peers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum CodexShare {
-    /// Nothing about Codex leaves this device.
+pub(crate) enum Share {
+    /// Nothing about the agent leaves this device.
     #[default]
     Off,
-    /// Thread titles, project and activity.
+    /// Titles, project and activity.
     Titles,
-    /// Those, plus the latest prompts and final replies.
+    /// Those, plus the latest prompts and replies.
     Messages,
+    /// Live sessions peers can type into and answer (Claude only).
+    Full,
 }
 
-impl CodexShare {
+impl Share {
     fn is_off(&self) -> bool {
         *self == Self::Off
+    }
+}
+
+/// Which agent a sharing level applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ShareAgent {
+    Claude,
+    Codex,
+}
+
+const CODEX_NO_FULL: &str = "Codex sharing is read-only: off, titles or messages";
+
+/// `share_codex` from TOML; `full` is refused rather than silently lowered.
+fn codex_share<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Share, D::Error> {
+    match Share::deserialize(d)? {
+        Share::Full => Err(serde::de::Error::custom(CODEX_NO_FULL)),
+        s => Ok(s),
     }
 }
 
@@ -154,7 +179,8 @@ impl Default for Fleet {
             xfer: XferConfig::default(),
             folders: Vec::new(),
             keep_versions_hours: 48,
-            share_codex: CodexShare::Off,
+            share_claude: Share::Full,
+            share_codex: Share::Off,
         }
     }
 }
@@ -283,6 +309,17 @@ impl Fleet {
         } else {
             format!("{p} was not private")
         })
+    }
+
+    /// Set how much of `agent`'s sessions peers see. Codex is read-only,
+    /// so `Full` is refused for it.
+    pub(crate) fn set_sharing(&mut self, agent: ShareAgent, level: Share) -> Result<(), String> {
+        match agent {
+            ShareAgent::Claude => self.share_claude = level,
+            ShareAgent::Codex if level == Share::Full => return Err(CODEX_NO_FULL.into()),
+            ShareAgent::Codex => self.share_codex = level,
+        }
+        Ok(())
     }
 
     /// The local directory of place `name`, or what to add to `file`
@@ -502,15 +539,38 @@ mod tests {
     fn codex_sharing_is_off_unless_opted_in() {
         let dir = tempfile::tempdir().unwrap();
         let mut f = Fleet::default();
-        assert_eq!(f.share_codex, CodexShare::Off);
+        assert_eq!(f.share_codex, Share::Off);
         f.save(dir.path()).unwrap();
         assert!(!std::fs::read_to_string(Fleet::file(dir.path())).unwrap().contains("share_codex"));
-        f.share_codex = CodexShare::Messages;
+        f.share_codex = Share::Messages;
         f.save(dir.path()).unwrap();
         assert!(std::fs::read_to_string(Fleet::file(dir.path())).unwrap().contains("share_codex = \"messages\""));
-        assert_eq!(Fleet::load(dir.path()).unwrap().share_codex, CodexShare::Messages);
+        assert_eq!(Fleet::load(dir.path()).unwrap().share_codex, Share::Messages);
         let t: Fleet = toml::from_str("share_codex = \"titles\"").unwrap();
-        assert_eq!(t.share_codex, CodexShare::Titles);
+        assert_eq!(t.share_codex, Share::Titles);
+        assert!(toml::from_str::<Fleet>("share_codex = \"full\"").is_err(), "Codex is read-only");
+        assert!(f.set_sharing(ShareAgent::Codex, Share::Full).is_err());
+        assert_eq!(f.share_codex, Share::Messages, "a refused level changes nothing");
+        f.set_sharing(ShareAgent::Codex, Share::Off).unwrap();
+        assert_eq!(f.share_codex, Share::Off);
+    }
+
+    #[test]
+    fn claude_sharing_defaults_full_and_keeps_explicit_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let old: Fleet = toml::from_str("device = \"laptop\"").unwrap();
+        assert_eq!(old.share_claude, Share::Full, "existing fleets keep sharing Claude");
+        for level in [Share::Off, Share::Titles, Share::Messages, Share::Full] {
+            let mut f = Fleet::default();
+            f.set_sharing(ShareAgent::Claude, level).unwrap();
+            f.save(dir.path()).unwrap();
+            assert_eq!(Fleet::load(dir.path()).unwrap().share_claude, level);
+        }
+        let mut f = Fleet::default();
+        f.set_sharing(ShareAgent::Claude, Share::Off).unwrap();
+        f.save(dir.path()).unwrap();
+        let body = std::fs::read_to_string(Fleet::file(dir.path())).unwrap();
+        assert!(body.contains("share_claude = \"off\""), "off must not fall back to full: {body}");
     }
 
     #[test]

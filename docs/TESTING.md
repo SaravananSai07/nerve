@@ -270,7 +270,16 @@ For a manual run, follow [Local Codex sessions](DEPLOYMENT.md#local-codex-sessio
     from off to titles to messages, hide one thread, then switch off. Verify
     both `sync status --json` and the peer's Sessions: no first-prompt title
     fallback, no tools, only the open chat's tail and no remote shortcuts.
-    Repeat with an older peer; ordinary Claude state should still arrive.
+    Repeat with an older peer; ordinary Claude state should still arrive
+    when Claude sharing is Full.
+17. In **Settings → Sharing from this device** verify Claude Code Full and
+    Codex Off by default. Try `←`/`→`, cancel with `Esc`, then apply with
+    `Enter`. Restart and check the saved levels. With a full remote Claude
+    chat open, lower Claude to Messages, then Titles: controls and full chat
+    must disappear, then the snippets. Verify Off withdraws the row and Full
+    restores it. Stale Fetch, Send and Stop requests must be denied below Full.
+    Changing Claude must leave Codex unchanged and vice versa. Repeat with
+    a separate service and confirm a failed save never reports success.
 
 ## 5. Selecting and copying in Sessions
 

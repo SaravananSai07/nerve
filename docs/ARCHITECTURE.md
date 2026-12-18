@@ -200,6 +200,25 @@ notice, and retry with a small tail on the next observed turn. Keep at most
 outputs, attachments and unknown items. Discard stale replies. No Codex
 row, transcript or viewing hint goes through the Claude sync protocol.
 
+### Sharing from this device
+
+Settings stages one level at a time without writing on navigation. The
+publishing agent validates and saves the change, reloads fleet policy and
+requests publication. A separate viewer forwards an expiring local request
+through the service spool and follows its acknowledgement off the event loop.
+Only the publisher can confirm that save. A failed or missing fleet reload
+suppresses both agents’ session sharing.
+
+`share_claude` defaults to `full` for backwards compatibility. Below Full,
+strip ordinary sessions and pending prompts from the public state; block
+remote session commands and keep hook decisions local. For `titles` and
+`messages`, convert already privacy-filtered sessions to bounded previews.
+Reuse the existing Claude transcript tail rather than fetching more history.
+Codex defaults to `off` and takes its previews from the local TUI. Claude
+and Codex use the same preview format but negotiate independent versions.
+Downgrading removes open controls and cached full chat. Older publishing
+services cannot enforce this policy and must be upgraded.
+
 ## State model
 
 `Processing` → `ToolRunning(tool)` → `WaitingForInput` → `Idle` → `Error` →

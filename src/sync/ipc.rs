@@ -332,7 +332,7 @@ pub(crate) fn drive(
 ) -> Result<Option<Ended>, String> {
     fleet::set_up(sync_dir)?;
     let id = until.id().to_string();
-    let mut follower = if agent::agent_alive(sync_dir) {
+    let follower = if agent::agent_alive(sync_dir) {
         let f = Follower::log(sync_dir);
         put(sync_dir, &id, &req)?;
         if detach {
@@ -347,6 +347,27 @@ pub(crate) fn drive(
         handle.request_as(id, req);
         Follower::Own { handle, seen: 0 }
     };
+    wait(follower, until, max)
+}
+
+/// Forward only to an existing publisher. Never spin up a transient agent
+/// if the service exits between the liveness check and the spool write.
+pub(super) fn save_sharing(sync_dir: &Path, req: Request, expires: u64) -> Result<String, String> {
+    if !agent::agent_alive(sync_dir) {
+        return Err("Restart the sync service and try again.".into());
+    }
+    let id = protocol::new_id();
+    let follower = Follower::log(sync_dir);
+    put(sync_dir, &id, &req)?;
+    let remaining = expires.saturating_sub(crate::util::now_secs()).min(10) + 1;
+    match wait(follower, Until::Quiet(id), Duration::from_secs(remaining))? {
+        Some(end) if end.ok => Ok(end.msg),
+        Some(_) => Err("Sharing not saved. Check or update the sync service.".into()),
+        None => Err("Save unconfirmed. Check the sync service.".into()),
+    }
+}
+
+fn wait(mut follower: Follower, until: Until, max: Duration) -> Result<Option<Ended>, String> {
     let deadline = Instant::now() + max;
     let mut last = Instant::now();
     while Instant::now() < deadline {

@@ -32,7 +32,7 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, r: &Row, d: &DetailView, spin
     mx = meta.put(mx + 2, place, ink.dim);
     let status = match r.status {
         Status::Offline | Status::Gone => r.status.word().to_string(),
-        Status::Idle if r.key.origin == Origin::Codex && r.why.is_some() => "Interrupted".into(),
+        Status::Idle if (r.preview || r.key.origin == Origin::Codex) && r.why.is_some() => "Interrupted".into(),
         s => format!("{}, {}", s.word(), short_age(r.since)),
     };
     let status_x =
@@ -95,20 +95,25 @@ pub(crate) fn render(buf: &mut Buffer, area: Rect, r: &Row, d: &DetailView, spin
 
     let mut composer = vec![Ln::text(x, "─".repeat(usize::from(tw)), ink.dim)];
     match d.compose {
+        // A peer's preview is never replied to from here, whatever this
+        // device offers for the same id.
+        _ if r.preview => {
+            let dev = r.key.device.as_deref().unwrap_or("Its device");
+            let text = if r.status == Status::Offline {
+                format!("{dev} is offline · Last preview it shared")
+            } else {
+                format!("Read-only preview from {dev} · Continue in {} there", r.key.origin.app())
+            };
+            composer.extend(wrap(&text, tw).into_iter().map(|t| Ln::text(x, t, ink.dim)));
+        }
         // A supported local Codex session gets the coordinator's hint,
         // wrapped so a narrow panel keeps it whole, above the same editor.
-        // A peer's preview is never replied to from here, whatever this
-        // device's own Codex offers for the same id.
         compose if r.key.origin == Origin::Codex => {
             let hint = d.codex_hint.filter(|_| r.is_local());
-            let text = match (hint, r.key.device.as_deref()) {
-                (Some(hint), _) => hint.to_string(),
-                (None, Some(dev)) if r.status == Status::Offline => {
-                    format!("{dev} is offline · Last preview it shared")
-                }
-                (None, Some(dev)) => format!("Read-only preview from {dev} · Continue in Codex there"),
-                (None, None) if r.status == Status::Offline => "Disconnected · Last known conversation".into(),
-                (None, None) => "Read-only · Continue in Codex".into(),
+            let text = match hint {
+                Some(hint) => hint.to_string(),
+                None if r.status == Status::Offline => "Disconnected · Last known conversation".into(),
+                None => "Read-only · Continue in Codex".into(),
             };
             composer.extend(wrap(&text, tw).into_iter().map(|t| Ln::text(x, t, ink.dim)));
             if let (Some(_), Some(editor)) = (hint, compose) {
@@ -188,7 +193,7 @@ fn ask_card(r: &Row, d: &DetailView, ink: &Ink, x: u16, tw: u16) -> Vec<Ln> {
     if let Some(cmd) = r.ask.as_ref().and_then(|a| a.command.as_ref()) {
         out.extend(wrap(&format!("$ {cmd}"), inner).into_iter().map(|t| bar(Ln::text(x + 2, t, ink.dim))));
     }
-    if r.key.origin == Origin::Codex {
+    if r.preview || r.key.origin == Origin::Codex {
         return out;
     }
     out.push(bar(Ln::new()));
@@ -435,20 +440,25 @@ mod tests {
     }
 
     #[test]
-    fn a_peers_codex_preview_reads_only_even_with_a_hint_for_its_id_here() {
+    fn a_peers_preview_reads_only_even_with_a_hint_for_its_id_here() {
         use crate::tui::model::{start_row, RowKey};
         let spec = crate::sync::protocol::StartSpec { session: "c1".into(), dir: String::new(), prompt: "hi".into() };
-        let key = RowKey { origin: Origin::Codex, device: Some("studio".into()), id: "c1".into() };
-        let mut r = start_row(key, &spec, Status::Idle, String::new(), 3);
-        r.why = None;
-        let editor = crate::tui::editor::Editor::with_text("keep going", 1000);
-        let s = panel_with(&r, 80, Some("Steering the running turn"), Some(&editor));
-        assert!(s.contains("On studio") && s.contains("› hi"), "{s}");
-        assert!(s.contains("Read-only preview from studio · Continue in Codex there"), "{s}");
-        assert!(!s.contains("Steering") && !s.contains("keep going") && !s.contains("Send a prompt"), "{s}");
-        assert_eq!(s.matches("Read-only").count(), 1, "said once: {s}");
-        r.status = Status::Offline;
-        let s = panel_with(&r, 80, None, None);
-        assert!(s.contains("studio is offline · Last preview it shared"), "{s}");
+        for (origin, app) in [(Origin::Codex, "Codex"), (Origin::Claude, "Claude Code")] {
+            let key = RowKey { origin, device: Some("studio".into()), id: "c1".into() };
+            let mut r = start_row(key, &spec, Status::Idle, String::new(), 3);
+            (r.why, r.preview) = (None, true);
+            let editor = crate::tui::editor::Editor::with_text("keep going", 1000);
+            let s = panel_with(&r, 80, Some("Steering the running turn"), Some(&editor));
+            assert!(s.contains("On studio") && s.contains("› hi"), "{s}");
+            assert!(s.contains(&format!("Read-only preview from studio · Continue in {app} there")), "{s}");
+            assert!(!s.contains("Steering") && !s.contains("keep going") && !s.contains("Send a prompt"), "{s}");
+            assert_eq!(s.matches("Read-only").count(), 1, "said once: {s}");
+            (r.status, r.why) = (Status::Asking, Some(format!("Waiting for input in {app}.")));
+            let s = panel_with(&r, 80, None, None);
+            assert!(s.contains("Waiting for input") && !s.contains("Answer it") && !s.contains("press t"), "{s}");
+            r.status = Status::Offline;
+            let s = panel_with(&r, 80, None, None);
+            assert!(s.contains("studio is offline · Last preview it shared"), "{s}");
+        }
     }
 }

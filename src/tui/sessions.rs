@@ -176,11 +176,11 @@ fn answer_lines(r: &Row, v: &View, ink: &Ink, w: u16) -> Vec<Ln> {
     if let Some(sending) = v.detail.sending {
         return vec![Ln::text(6, sending, ink.dim)];
     }
-    if r.key.origin == Origin::Codex {
-        let line = if v.detail.codex_hint.is_some() {
+    if r.preview || r.key.origin == Origin::Codex {
+        let line = if v.detail.codex_hint.is_some() && !r.preview {
             r.status.word().to_string()
         } else {
-            format!("{} · Review in Codex (read-only here)", r.status.word())
+            format!("{} · Review in {} (read-only here)", r.status.word(), r.key.origin.app())
         };
         return vec![Ln::text(6, line, ink.dim)];
     }
@@ -324,6 +324,7 @@ mod tests {
             synced: false,
             can_send: true,
             tail: Vec::new(),
+            preview: false,
         }
     }
 
@@ -424,6 +425,18 @@ mod tests {
         }
         assert!(shot(&rows, &groups, Some(&cur), true, 80, 14).0.is_empty(), "panel alone");
         assert!(shot(&rows, &groups, Some(&cur), false, 80, 3).0.is_empty(), "too small");
+    }
+
+    #[test]
+    fn a_claude_preview_that_asks_offers_no_controls() {
+        let mut r = row("p1", 5);
+        r.key.device = Some("studio".into());
+        (r.status, r.why, r.preview, r.can_send) = (Status::Asking, Some("Waiting".into()), true, false);
+        let rows = [r.clone()];
+        let groups = arrange(&rows, crate::config::Grouping::Priority, None, None);
+        let text = shot(&rows, &groups, Some(&r.key), false, 100, 12).1.join("\n");
+        assert!(text.contains("Asking · Review in Claude Code (read-only here)"), "{text}");
+        assert!(!text.contains("Open") && !text.contains("terminal") && !text.contains("Reply"), "{text}");
     }
 
     #[test]

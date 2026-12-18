@@ -1,9 +1,9 @@
 # nerve
 
-A TUI for watching, answering and steering Claude Code sessions across
-terminal tabs, tmux panes and your other devices. Local [Codex conversations](#codex)
-appear automatically in the same list. Reply, steer and interrupt when the
-local Codex server supports it.
+Keep an eye on Claude Code and [Codex](#codex) from one terminal. Nerve finds
+running sessions automatically and puts the ones waiting for you at the top.
+Open a conversation to read recent messages, answer a Claude Code question
+or steer a running Codex task. Pair your devices to follow work on another machine.
 
 ## What it does
 
@@ -62,10 +62,23 @@ Use **`R` Rename** to change the title in Codex without starting a turn.
 Answer questions and permissions in Codex itself. Standalone writers,
 pinned servers and sessions without verified direct input stay read-only.
 
-Codex stays on this device by default. To show **read-only previews** on
-paired devices, [opt in on the source](docs/DEPLOYMENT.md#sharing-codex-previews).
-Titles and short message previews are separate choices. Notifications stay
-local. Remote control, hand-off and cost estimates aren't available for Codex.
+## Sharing from this device
+
+Open **Settings → Sharing from this device** on the source device. Choose
+Claude Code or Codex, use `←`/`→` to preview a change, then `Enter` to save
+or `Esc` to cancel. `●` marks the saved level. No config edit is required.
+
+| Level | Shared with linked devices |
+|---|---|
+| Off (Codex default) | No sessions for this agent |
+| Titles | Read-only titles, project names and activity |
+| Messages | Titles plus up to eight recent prompts and replies per preview |
+| Full (Claude Code default, Claude only) | Existing session sync and available remote controls |
+
+These settings don't affect local discovery. Private sessions and folders stay
+hidden. Codex needs the source TUI open and includes messages only from the
+open local conversation. Codex notifications and controls stay local.
+[Upgrade the sync service before restricting Claude sharing](docs/DEPLOYMENT.md#sharing-from-this-device).
 
 ## Keybindings
 

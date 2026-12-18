@@ -19,7 +19,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use super::chunks::{FileRef, Store};
 use super::connect;
-use super::fleet::{self, Fleet};
+use super::fleet::{self, Fleet, Share, ShareAgent};
 use super::folders;
 use super::inject;
 use super::ipc::{self, Outcome};
@@ -68,7 +68,8 @@ pub(crate) struct PeerView {
 pub(crate) struct SyncView {
     pub(crate) me: String,
     pub(crate) running: bool,
-    pub(crate) sharing_codex: bool,
+    pub(crate) share_codex: Share,
+    pub(crate) share_claude: Share,
     pub(crate) error: Option<String>,
     pub(crate) relays: Vec<RelayHealth>,
     pub(crate) peers: Vec<PeerView>,
@@ -151,6 +152,12 @@ pub(crate) enum Request {
         pull: bool,
     },
     SetAway(bool),
+    /// A privacy change must not sit in the service spool indefinitely.
+    SetSharing {
+        agent: ShareAgent,
+        level: Share,
+        expires: u64,
+    },
     /// Keep a folder or one session on this device, or make it visible
     /// again (fleet.toml `private` / `private_sessions`).
     SetPrivate {
@@ -270,7 +277,8 @@ pub(crate) fn agent_alive(sync_dir: &Path) -> bool {
 pub(crate) fn spawn(ctx: Ctx) -> std::io::Result<AgentHandle> {
     let view = Arc::new(Mutex::new(SyncView {
         me: ctx.fleet.device.clone(),
-        sharing_codex: ctx.fleet.share_codex != fleet::CodexShare::Off,
+        share_codex: ctx.fleet.share_codex,
+        share_claude: ctx.fleet.share_claude,
         private: ctx.fleet.private.clone(),
         private_sessions: ctx.fleet.private_sessions.clone(),
         notify: NotifyBook::load(ctx.paths.config_dir()),
@@ -386,6 +394,7 @@ const SEND_MAX_AGE_SECS: u64 = 300;
 
 /// What a background thread finished.
 enum Done {
+    Sharing(String, Result<String, String>),
     /// A run's new status.
     Run(RunStatus),
     /// A session started for `from`: (request id, outcome).
@@ -563,8 +572,8 @@ async fn run(
             }
             r = rx.recv() => {
                 let Some((id, r)) = r else {
-                    if a.ctx.long_lived() && a.ctx.fleet.share_codex != fleet::CodexShare::Off {
-                        a.ctx.fleet.share_codex=fleet::CodexShare::Off;
+                    if a.ctx.long_lived() && a.ctx.fleet.share_codex != Share::Off {
+                        a.ctx.fleet.share_codex=Share::Off;
                         a.publish_now=true;
                         let _=tokio::time::timeout(Duration::from_millis(500),a.maybe_publish()).await;
                     }
@@ -607,7 +616,7 @@ async fn run(
                 if last_scan.elapsed() >= SCAN_EVERY {
                     last_scan = Instant::now();
                     a.scan().await;
-                    if a.ctx.fleet.share_codex != fleet::CodexShare::Off && !a.peers.is_empty() {
+                    if a.ctx.fleet.share_codex != Share::Off && !a.peers.is_empty() {
                         input.forward(&a.ctx.fleet,&a.ctx.sync_dir,a.hub.as_deref()).await;
                     }
                 }
@@ -647,6 +656,11 @@ impl Agent {
 
     async fn finished(&mut self, d: Done) {
         match d {
+            Done::Sharing(id, res) => {
+                self.fleet_mtime = None;
+                self.reload_fleet().await;
+                self.outcome(&id, res);
+            }
             Done::Run(st) => self.on_run(st).await,
             Done::Started(to, re, res) => {
                 match res {
@@ -770,6 +784,12 @@ impl Agent {
                     p.last_heard = Some(now);
                 }
             }
+        }
+        // A stale client may still have a full session row or know its id.
+        // Enforce the sender's policy here, independently of the UI and wire format.
+        if !is_me && !allows_session_request(self.ctx.fleet.share_claude, &inb.envelope.body) {
+            self.ack(&inb.sender, &id, false, "Claude session controls aren't shared on this device").await;
+            return;
         }
         match inb.envelope.body {
             Body::State(state) => {
@@ -1026,14 +1046,17 @@ impl Agent {
     /// Pick up fleet.toml edits (pairing, `nerve sync relay`) without a restart.
     async fn reload_fleet(&mut self) {
         let m = fleet_mtime(&self.ctx.sync_dir);
-        if m == self.fleet_mtime {
+        if m.is_some() && m == self.fleet_mtime {
             return;
         }
         self.fleet_mtime = m;
         let Some(f) = Fleet::load(&self.ctx.sync_dir) else {
-            self.ctx.fleet.share_codex = fleet::CodexShare::Off;
+            self.publish_now |= self.ctx.fleet.share_codex != Share::Off || self.ctx.fleet.share_claude != Share::Off;
+            self.ctx.fleet.share_codex = Share::Off;
+            self.ctx.fleet.share_claude = Share::Off;
             if let Ok(mut v) = self.view.lock() {
-                v.sharing_codex = false;
+                v.share_codex = Share::Off;
+                v.share_claude = Share::Off;
             }
             return;
         };
@@ -1043,7 +1066,8 @@ impl Agent {
             let _ = self.t.client.connect_relay(r.as_str()).await;
         }
         if let Ok(mut v) = self.view.lock() {
-            v.sharing_codex = f.share_codex != fleet::CodexShare::Off;
+            v.share_codex = f.share_codex;
+            v.share_claude = f.share_claude;
             v.private = f.private.clone();
             v.private_sessions = f.private_sessions.clone();
             v.bulk_over = f.xfer.bulk_over;
@@ -1056,6 +1080,8 @@ impl Agent {
                 hub.codex.lock().unwrap_or_else(|e| e.into_inner()).receive(b"[]");
             }
         }
+        self.publish_now |=
+            self.ctx.fleet.share_claude != f.share_claude || self.ctx.fleet.share_codex != f.share_codex;
         self.ctx.fleet = f;
         self.folders_follow_fleet();
         self.share_names();
@@ -1259,6 +1285,29 @@ impl Agent {
                 let msg = if on { "away mode on: questions route to peers" } else { "away mode off" };
                 self.outcome(&id, Ok(msg.into()));
             }
+            Request::SetSharing { agent, level, expires } => {
+                let dir = self.ctx.sync_dir.clone();
+                if crate::util::now_secs() > expires {
+                    self.outcome(&id, Err("Sharing change expired. Check Settings and try again.".into()));
+                } else if self.ctx.long_lived() {
+                    let res = Fleet::load(&dir).ok_or_else(|| "Can't read fleet.toml".to_string()).and_then(|mut f| {
+                        f.set_sharing(agent, level)?;
+                        f.save(&dir).map_err(|e| e.to_string())?;
+                        Ok("Sharing saved.".to_string())
+                    });
+                    self.fleet_mtime = None;
+                    self.reload_fleet().await;
+                    self.outcome(&id, res);
+                } else {
+                    // Only the publisher may confirm a save. Keep handling
+                    // peer events while waiting for its acknowledgement.
+                    let done = self.done.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let res = ipc::save_sharing(&dir, r, expires);
+                        let _ = done.send(Done::Sharing(id, res));
+                    });
+                }
+            }
             Request::SetPrivate { target, on } => {
                 let dir = self.ctx.sync_dir.clone();
                 let res = Fleet::load(&dir).ok_or_else(|| "no fleet.toml".to_string()).and_then(|mut f| {
@@ -1352,6 +1401,20 @@ impl Agent {
             let _ = fail_done.send(Done::Started(from, fail_id, Err(e)));
         }
     }
+}
+
+fn allows_session_request(level: Share, body: &Body) -> bool {
+    level == Share::Full
+        || !matches!(
+            body,
+            Body::Send { .. }
+                | Body::Answer { .. }
+                | Body::Stop { .. }
+                | Body::SetNotify { .. }
+                | Body::Fetch { .. }
+                | Body::Start(_)
+                | Body::HandoffOffer(_)
+        )
 }
 
 /// Stop a session running here. The pid is re-validated right before the
@@ -1487,6 +1550,21 @@ fn subagent_report(transcript: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_levels_block_stale_session_commands() {
+        for body in [
+            Body::Stop { session: "a".into() },
+            Body::Send { session: "a".into(), text: "hello".into() },
+            Body::Fetch { session: "a".into(), what: protocol::FetchWhat::Transcript },
+        ] {
+            assert!(allows_session_request(Share::Full, &body));
+            for level in [Share::Off, Share::Titles, Share::Messages] {
+                assert!(!allows_session_request(level, &body));
+                assert!(allows_session_request(level, &Body::SyncNow));
+            }
+        }
+    }
 
     #[test]
     fn one_agent_holds_the_lock_until_it_goes() {

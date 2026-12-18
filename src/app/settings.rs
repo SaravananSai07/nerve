@@ -7,10 +7,18 @@ use super::dialog::toggle;
 use super::fleet::{age, online};
 use super::App;
 use crate::sync::agent::FleetReq;
+use crate::sync::fleet::{Share, ShareAgent};
 use crate::tui::dialog::{Dialog, WhoMode};
 use crate::tui::model::short_age;
-use crate::tui::settings::{DeviceLine, Item, NotifyLine, PrivateLine, SettingsView};
+use crate::tui::settings::{levels, DeviceLine, Item, NotifyLine, PrivateLine, SettingsView, ShareLine};
 use crate::tui::Page;
+
+/// The level next to `from` among `agent`'s, stopping at either end.
+fn step(agent: ShareAgent, from: Share, forward: bool) -> Share {
+    let levels = levels(agent);
+    let at = levels.iter().position(|l| *l == from).unwrap_or(0);
+    levels[if forward { (at + 1).min(levels.len() - 1) } else { at.saturating_sub(1) }]
+}
 
 impl App {
     pub(super) fn settings_key(&mut self, code: KeyCode) {
@@ -23,17 +31,45 @@ impl App {
             }
         }
         match code {
+            // Moving away drops a sharing level that wasn't applied.
             KeyCode::Char('j') | KeyCode::Down => {
+                self.ui.sharing_edit = None;
                 self.ui.settings_cursor = (self.ui.settings_cursor + 1).min(n.saturating_sub(1))
             }
-            KeyCode::Char('k') | KeyCode::Up => self.ui.settings_cursor = self.ui.settings_cursor.saturating_sub(1),
-            KeyCode::Esc => self.ui.page = Page::Sessions,
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.ui.sharing_edit = None;
+                self.ui.settings_cursor = self.ui.settings_cursor.saturating_sub(1)
+            }
+            KeyCode::Esc => {
+                if self.ui.sharing_edit.take().is_none() {
+                    self.ui.page = Page::Sessions
+                }
+            }
             KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') => {
                 let forward = matches!(code, KeyCode::Right | KeyCode::Char('l'));
                 match view.item() {
                     Some(Item::Theme) => self.cycle_theme(forward),
                     Some(Item::Notify(_)) => self.ui.settings_col = u8::from(forward),
+                    // Only stages a level: nothing is shared until Enter.
+                    Some(Item::Share(_)) if self.ui.sharing_pending.is_some() => self.say_saving(),
+                    Some(Item::Share(i)) => {
+                        let line = &view.sharing[i];
+                        let next = step(line.agent, line.chosen(), forward);
+                        self.ui.sharing_edit = (next != line.saved).then_some((line.agent, next));
+                    }
                     _ => {}
+                }
+            }
+            KeyCode::Char(' ') | KeyCode::Enter if matches!(view.item(), Some(Item::Share(_))) => {
+                let Some(Item::Share(i)) = view.item() else { return };
+                let (agent, staged) = (view.sharing[i].agent, view.sharing[i].staged);
+                match staged {
+                    Some(_) if self.ui.sharing_pending.is_some() => self.say_saving(),
+                    Some(level) => {
+                        self.ui.sharing_edit = None;
+                        self.set_sharing(agent, level);
+                    }
+                    None => self.say("Press ← → to choose what to share, then Enter.".to_string()),
                 }
             }
             KeyCode::Char(' ') | KeyCode::Enter => match view.item() {
@@ -73,7 +109,18 @@ impl App {
         };
         self.fill_fleet_settings(&mut v);
         v.cursor = self.ui.settings_cursor.min(v.items().len().saturating_sub(1));
+        // A staged level only counts on the row the cursor is on.
+        let cur = v.item();
+        for (i, s) in v.sharing.iter_mut().enumerate() {
+            if cur != Some(Item::Share(i)) {
+                s.staged = None;
+            }
+        }
         v
+    }
+
+    fn say_saving(&mut self) {
+        self.say("Still saving the last sharing change. Try again in a moment.".to_string());
     }
 
     fn fill_fleet_settings(&self, v: &mut SettingsView) {
@@ -87,6 +134,16 @@ impl App {
             return;
         }
         v.sync = true;
+        let edit = self.ui.sharing_edit;
+        v.sharing = [(ShareAgent::Claude, self.agent.share_claude), (ShareAgent::Codex, self.agent.share_codex)]
+            .into_iter()
+            .map(|(agent, saved)| ShareLine {
+                agent,
+                saved,
+                staged: edit.filter(|(a, l)| *a == agent && *l != saved).map(|(_, l)| l),
+            })
+            .collect();
+        v.sharing_pending = self.ui.sharing_pending.is_some();
         for p in &self.agent.peers {
             let age = age(p.state_generated_at);
             let online = online(p);
@@ -198,9 +255,28 @@ impl App {
             }
             Some(Item::Device(_)) => vec![h("c", "Connect a device"), h("Tab", "Next page")],
             Some(Item::Connect) => vec![h("↵", "Connect a device"), h("Tab", "Next page")],
+            Some(Item::Share(i)) if view.sharing.get(i).is_some_and(|s| s.staged.is_some()) => {
+                vec![h("← →", "Choose"), h("↵", "Apply"), h("Esc", "Cancel"), h("Tab", "Next page")]
+            }
+            Some(Item::Share(_)) => vec![h("← →", "Choose level"), h("Tab", "Next page")],
             _ => vec![h("← →", "Theme"), h("Tab", "Next page")],
         };
         v.push(h("?", "Keys"));
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_steps_and_stops_at_the_ends() {
+        let at = step;
+        assert_eq!(at(ShareAgent::Claude, Share::Titles, true), Share::Messages);
+        assert_eq!(at(ShareAgent::Claude, Share::Full, true), Share::Full);
+        assert_eq!(at(ShareAgent::Claude, Share::Off, false), Share::Off);
+        assert_eq!(at(ShareAgent::Codex, Share::Messages, true), Share::Messages, "Codex has no Full");
+        assert_eq!(at(ShareAgent::Codex, Share::Messages, false), Share::Titles);
     }
 }
